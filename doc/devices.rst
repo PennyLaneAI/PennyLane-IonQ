@@ -11,6 +11,10 @@ shot counts are split into jobs with a common shot count, and results retain the
 original circuit order.
 Shot vectors return one result per shot partition.
 
+Supported operations and measurements are declared in ``pennylane_ionq/ionq.toml``.
+PennyLane builds the default preprocessing pipeline from these capabilities, using
+the operations for the selected ``qis`` or ``native`` gate set.
+
 Currently, access is available to two remote devices: one to access an ideal
 trapped-ion simulator and another to access to IonQ's trapped-ion QPUs.
 

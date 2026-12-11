@@ -116,5 +116,8 @@ repository = "http://xanadu.ai"
 [tool.setuptools.packages.find]
 include = ["pennylane_ionq*"]
 
+[tool.setuptools.package-data]
+pennylane_ionq = ["*.toml"]
+
 [tool.setuptools.dynamic]
 version = {attr = "pennylane_ionq._version.__version__"}

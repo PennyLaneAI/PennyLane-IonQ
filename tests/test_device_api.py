@@ -14,6 +14,7 @@
 """Device interface integration tests against a simulated IonQ backend."""
 
 from copy import deepcopy
+from dataclasses import replace
 
 import numpy as np
 import pennylane2 as qp
@@ -88,7 +89,7 @@ def test_device_interface(device_class, name):
     assert not isinstance(device, qp.devices.LegacyDevice)
     assert device.supports_derivatives() is False
     assert device.shots.total_shots is None
-    assert device.setup_execution_config() == ExecutionConfig()
+    assert device.setup_execution_config().mcm_config.mcm_method == "device"
 
 
 def test_preprocessing_decomposes_and_preserves_supported_gates(ionq_backend):
@@ -329,7 +330,7 @@ def test_execute_config_postselection_warning(ionq_backend):
         assert device.execute(tape, config) == -1
 
 
-@pytest.mark.parametrize("mcm_method", [None, "deferred"])
+@pytest.mark.parametrize("mcm_method", [None, "deferred", "device"])
 def test_setup_execution_config_preserves_options(mcm_method):
     """Configuration setup preserves transform gradients and supported MCM options."""
     device = SimulatorDevice(2)
@@ -344,15 +345,56 @@ def test_setup_execution_config_preserves_options(mcm_method):
 
     resolved_config = device.setup_execution_config(config, circuit)
 
-    assert resolved_config == original_config
+    expected_config = replace(
+        original_config, mcm_config=MCMConfig(mcm_method=mcm_method or "device")
+    )
+    assert resolved_config == expected_config
     assert config == original_config
 
 
-@pytest.mark.parametrize("mcm_method", ["one-shot", "device"])
+@pytest.mark.parametrize("mcm_method", ["one-shot", "single-branch-statistics"])
 def test_setup_execution_config_rejects_unsupported_mcm_method(mcm_method):
     """Unsupported MCM execution methods fail during configuration setup."""
     config = ExecutionConfig(mcm_config=MCMConfig(mcm_method=mcm_method))
     circuit = QuantumScript([qp.X(0)], [qp.probs(wires=0)], shots=5)
 
-    with pytest.raises(ValueError, match=f"{mcm_method}.*is not supported"):
+    with pytest.raises(qp.exceptions.QuantumFunctionError, match=f"{mcm_method}.*unsupported"):
         SimulatorDevice(1).setup_execution_config(config, circuit)
+
+
+@pytest.mark.parametrize("gateset", ["qis", "native"])
+def test_capabilities_select_gate_set(gateset):
+    """Each device keeps the capabilities of its selected gate set."""
+    device = SimulatorDevice(2, gateset=gateset)
+    other_gateset = "native" if gateset == "qis" else "qis"
+    other_device = SimulatorDevice(2, gateset=other_gateset)
+
+    assert device.capabilities.supports_operation(qp.RX(0.1, 0)) == (gateset == "qis")
+    assert device.capabilities.supports_operation(GPI(0.1, 0)) == (gateset == "native")
+    assert other_device.capabilities.supports_operation(qp.RX(0.1, 0)) == (gateset == "native")
+    assert other_device.capabilities.supports_operation(GPI(0.1, 0)) == (gateset == "qis")
+    assert device.capabilities.filter(finite_shots=False).measurement_processes == {}
+
+
+def test_capabilities_are_independent_per_instance():
+    """Customizing one device's capabilities does not affect other instances."""
+    device = SimulatorDevice(1, gateset="native")
+    device.capabilities.operations.pop("GPI")
+    assert SimulatorDevice(1, gateset="native").capabilities.supports_operation("GPI")
+    assert IonQDevice.capabilities.supports_operation("GPI")
+
+
+def test_overlapping_observables_are_diagonalized_once(ionq_backend):
+    """Capabilities request shared basis rotations for overlapping observables."""
+    device = QPUDevice(2)
+    tape = QuantumScript(
+        [qp.RY(0.4, 0), qp.RY(0.7, 1)],
+        [qp.expval(qp.X(0)), qp.expval(qp.X(0) @ qp.X(1))],
+        shots=10000,
+    )
+
+    (result,) = qp.execute((tape,), device)
+
+    np.testing.assert_allclose(result, [np.sin(0.4), np.sin(0.4) * np.sin(0.7)], atol=0.001)
+    assert len(ionq_backend) == 1
+    assert ionq_backend[0]["type"] == "ionq.circuit.v1"

@@ -945,7 +945,7 @@ class TestJobAttribute:
         with graph-based decomposition."""
         dev = IonQDevice(wires=3, target="foo")
 
-        assert "Toffoli" in dev.operations
+        assert "Toffoli" in dev.capabilities.operations
 
         ops = [qp.Hadamard(0), qp.Hadamard(1), qp.Toffoli(wires=[0, 1, 2])]
         tape = qp.tape.QuantumScript(ops, [qp.probs(wires=[0, 1, 2])], shots=1024)
@@ -1939,9 +1939,8 @@ class TestMidCircuitMeasurement:
         assert data.count("h q") == 1
         assert data.rfind("h q") > data.rfind("reset q")
 
-    def test_stopping_condition(self):
-        """The stopping condition accepts mid-circuit measurements and
-        conditionals with a supported base, and rejects unsupported gates."""
+    def test_capabilities_support_mid_circuit_measurements(self):
+        """Capabilities accept mid-circuit measurements and reject conditionals."""
         dev = IonQDevice(wires=(0,))
 
         with qp.queuing.AnnotatedQueue() as _tape_queue:
@@ -1951,11 +1950,11 @@ class TestMidCircuitMeasurement:
         tape = qp.tape.QuantumScript.from_queue(_tape_queue)
         mcm, cond_supported, cond_unsupported = tape.operations
 
-        assert dev.stopping_condition(mcm) is True
-        assert dev.stopping_condition(cond_supported) is True
-        assert dev.stopping_condition(cond_unsupported) is False
-        assert dev.stopping_condition(qp.PauliX(0)) is True
-        assert dev.stopping_condition(qp.QubitUnitary(np.eye(2), wires=0)) is False
+        assert dev.capabilities.supports_operation(mcm) is True
+        assert dev.capabilities.supports_operation(cond_supported) is False
+        assert dev.capabilities.supports_operation(cond_unsupported) is False
+        assert dev.capabilities.supports_operation(qp.PauliX(0)) is True
+        assert dev.capabilities.supports_operation(qp.QubitUnitary(np.eye(2), wires=0)) is False
 
     def test_apply_plain_with_rotations_stays_v1(self, monkeypatch):
         """A tape without mid-circuit measurements stays on the v1 gate-list

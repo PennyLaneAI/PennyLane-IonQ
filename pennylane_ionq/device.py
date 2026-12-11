@@ -20,28 +20,19 @@ This module contains the device class for constructing IonQ devices for PennyLan
 import inspect
 import logging
 import warnings
+from copy import deepcopy
+from pathlib import Path
 from time import sleep
 
 import numpy as np
 from pennylane2 import SparseHamiltonian, pauli_decompose
-from pennylane2.core import CompilePipeline, QuantumScript, SampleMeasurement, transform
+from pennylane2.core import CompilePipeline, QuantumScript, transform
 from pennylane2.devices import Device, ExecutionConfig
-from pennylane2.devices.preprocess import (
-    decompose,
-    validate_device_wires,
-    validate_measurements,
-    validate_observables,
-)
+from pennylane2.devices.preprocess import decompose
 from pennylane2.measurements import ProbabilityMP
 from pennylane2.ops import Identity, MidMeasure, PauliX, PauliY, PauliZ
 from pennylane2.ops.op_math import Conditional, Exp, LinearCombination, Prod, SProd, Sum
 from pennylane2.resource import resources_from_tape
-from pennylane2.transforms import (
-    broadcast_expand,
-    defer_measurements,
-    diagonalize_measurements,
-    split_non_commuting,
-)
 from pennylane2.wires import Wires
 
 from .api_client import Job, JobExecutionError, ResultsTypes
@@ -84,12 +75,22 @@ _qis_operation_map = {
     "IsingXX": "xx",
     "IsingYY": "yy",
     "IsingZZ": "zz",
+    # Handled in Python rather than serialized as IonQ gate-list entries.
+    "Identity": None,
+    "GlobalPhase": None,
+    "Barrier": None,
+    "MidMeasure": None,
 }
 
 _native_operation_map = {
     "GPI": "gpi",
     "GPI2": "gpi2",
     "MS": "ms",
+    # Handled in Python rather than serialized as IonQ gate-list entries.
+    "Identity": None,
+    "GlobalPhase": None,
+    "Barrier": None,
+    "MidMeasure": None,
 }
 
 _GATESET_OPS = {
@@ -208,8 +209,7 @@ class IonQDevice(Device):
     # pylint: disable=too-many-instance-attributes
     name = "ionq"
 
-    # QubitUnitary and the Hermitian observable are not supported.
-    observables = {"PauliX", "PauliY", "PauliZ", "Hadamard", "Identity", "Prod"}
+    config_filepath = str(Path(__file__).with_name("ionq.toml"))
 
     # pylint: disable=too-many-arguments
     NOISE_MODELS = {
@@ -281,6 +281,13 @@ class IonQDevice(Device):
         self.dry_run = dry_run
         self.metadata = metadata
         self._operation_map = _GATESET_OPS[gateset]
+        # different gateset option leads to different instance capabilities
+        self.capabilities = deepcopy(self.capabilities)
+        self.capabilities.operations = {
+            name: properties
+            for name, properties in self.capabilities.operations.items()
+            if name in self._operation_map
+        }
         self.histograms = []
         self.memory_results = None
         self._samples = None
@@ -297,52 +304,24 @@ class IonQDevice(Device):
         """Number of physical qubits allocated to this device."""
         return len(self.wires)
 
-    def supports_observable(self, observable):
-        """Whether an observable can be measured using the supported bases."""
-        if isinstance(observable, (Prod, Sum, LinearCombination)):
-            return all(self.supports_observable(op) for op in observable.operands)
-        if isinstance(observable, SProd):
-            return self.supports_observable(observable.base)
-        return observable.name in self.observables
-
-    def setup_execution_config(
-        self, config: ExecutionConfig | None = None, circuit: QuantumScript | None = None
-    ) -> ExecutionConfig:
-        """Validate execution options and resolve the standard device configuration."""
-        config = config or ExecutionConfig()
-        mcm_method = config.mcm_config.mcm_method
-        if mcm_method not in (None, "deferred"):
-            raise ValueError(f"Mid-circuit measurement method {mcm_method!r} is not supported.")
-        return super().setup_execution_config(config, circuit)
-
     def preprocess_transforms(
         self, execution_config: ExecutionConfig | None = None
     ) -> CompilePipeline:
-        """Compile circuits into supported operations and compatible measurements."""
+        """Extend the capabilities-based pipeline with IonQ execution constraints."""
         execution_config = execution_config or self.setup_execution_config()
-        program = CompilePipeline()
-        if execution_config.mcm_config.mcm_method == "deferred":
-            program.add_transform(defer_measurements, allow_postselect=False)
-        program.add_transform(_validate_circuit)
-        program.add_transform(validate_device_wires, wires=self.wires, name=self.name)
-        program.add_transform(
-            validate_measurements,
-            sample_measurements=lambda measurement: isinstance(measurement, SampleMeasurement),
-            name=self.name,
-        )
-        program.add_transform(
-            validate_observables, stopping_condition=self.supports_observable, name=self.name
-        )
-        program.add_transform(split_non_commuting)
-        program.add_transform(diagonalize_measurements)
-        program.add_transform(
-            decompose,
-            target_gates=self.operations | {"Identity", "GlobalPhase", "Barrier"},
-            stopping_condition=self.stopping_condition,
-            skip_initial_state_prep=False,
-            name=self.name,
-        )
-        program.add_transform(broadcast_expand)
+        program = super().preprocess_transforms(execution_config)
+
+        # The default decomposition currently skips initial state preparation.
+        # IonQ needs it decomposed into gates, as declared in the capabilities.
+        for bound_transform in program:
+            if bound_transform.tape_transform is decompose.tape_transform:
+                bound_transform.kwargs["skip_initial_state_prep"] = (
+                    self.capabilities.initial_state_prep
+                )
+
+        # Deferred conditionals must become controlled gates before validation.
+        validation_index = int(execution_config.mcm_config.mcm_method == "deferred")
+        program.insert(validation_index, _validate_circuit)
         return program
 
     def reset(self, circuits_array_length=1):
@@ -513,35 +492,6 @@ class IonQDevice(Device):
         # diagonalize observables
         for operation in rotations:
             self._apply_operation(operation, circuit_index)
-
-    @property
-    def operations(self):
-        """Get the supported set of operations.
-
-        Returns:
-            set[str]: the set of PennyLane operation names the device supports
-        """
-        return set(self._operation_map.keys())
-
-    @property
-    def stopping_condition(self):
-        """Callable: Returns the stopping condition for the device.
-
-        Extends the default to accept mid-circuit measurements, which are
-        submitted via the qasm3 path. Classically controlled operations
-        (``qp.cond``) are also accepted here so that they reach the device
-        intact and are rejected with a clear error instead of a failed
-        decomposition.
-        """
-
-        def accepts_obj(obj):
-            if isinstance(obj, MidMeasure):
-                return True
-            if isinstance(obj, Conditional):
-                return accepts_obj(obj.base)
-            return obj.name in self.operations | {"Identity", "GlobalPhase", "Barrier"}
-
-        return accepts_obj
 
     def apply(self, operations, *, shots, **kwargs):
         """Submit operations and optional rotations with an explicit job shot count."""
