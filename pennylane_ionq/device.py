@@ -192,41 +192,41 @@ def _decompose_evolution(operation, wires: list[int]) -> tuple[list[str], list[f
     return terms, coefficients
 
 
+def _map_operand_to_term(operand):
+    try:
+        return PAULI_MAP[operand.name]
+    except KeyError as exc:
+        supported = ", ".join(PAULI_MAP.keys())
+        raise KeyError(
+            f"Operand {operand.name} is not supported for Evolution gate. "
+            f"Supported operands: {supported}."
+        ) from exc
+
+def _join_terms(terms, wires):
+    """Pennylane uses big-endian ordering, IonQ uses little-endian ordering."""
+    big_endian_term = "".join(terms.get(wire, "I") for wire in wires)
+    little_endian_term = big_endian_term[::-1]
+    return little_endian_term
+
 def _operations_to_ionq_pauli_names(ops, wires) -> list[str]:
     """Converts a list of operations to a list of IonQ compatible Pauli matrix names."""
-
-    def map_operand_to_term(operand):
-        try:
-            return PAULI_MAP[operand.name]
-        except KeyError as exc:
-            supported = ", ".join(PAULI_MAP.keys())
-            raise KeyError(
-                f"Operand {operand.name} is not supported for Evolution gate. "
-                f"Supported operands: {supported}."
-            ) from exc
-
-    def join_terms(terms, wires):
-        """Pennylane uses big-endian ordering, IonQ uses little-endian ordering."""
-        big_endian_term = "".join(terms.get(wire, "I") for wire in wires)
-        little_endian_term = big_endian_term[::-1]
-        return little_endian_term
 
     ionq_terms = []
     for op in ops:
         terms = {}
         if isinstance(op, Prod):
             for operand in op.operands:
-                term_name = map_operand_to_term(operand)
+                term_name = _map_operand_to_term(operand)
                 term_wire = operand.wires[0]
                 terms[term_wire] = term_name
-            ionq_terms.append(join_terms(terms, wires))
+            ionq_terms.append(_join_terms(terms, wires))
         elif isinstance(op, (PauliX, PauliY, PauliZ)):
-            term_name = map_operand_to_term(op)
+            term_name = _map_operand_to_term(op)
             term_wire = op.wires[0]
             terms[term_wire] = term_name
-            ionq_terms.append(join_terms(terms, wires))
+            ionq_terms.append(_join_terms(terms, wires))
         elif isinstance(op, Identity):
-            ionq_terms.append(join_terms(terms, wires))
+            ionq_terms.append(_join_terms(terms, wires))
         else:
             raise OperatorNotSupportedInEvolutionGateGenerator(
                 f"Unsupported operator in generator of Evolution gate: {op}"
