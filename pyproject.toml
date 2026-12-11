@@ -30,7 +30,7 @@ classifiers = [
 ]
 requires-python = ">=3.12"
 dependencies = [
-    "pennylane>=0.44",
+    "pennylane2>=2.0.0.dev8",
     "numpy",
     "python-dateutil",
     "requests",
@@ -47,7 +47,7 @@ docs = [
     "sphinxcontrib-qthelp==2.0.0",
     "sphinxcontrib-serializinghtml==2.0.0",
     "pennylane-sphinx-theme",  # do not pin this
-    "pennylane @ git+https://github.com/PennyLaneAI/pennylane.git@main",
+    "pennylane2 @ git+https://github.com/PennyLaneAI/pennylane.git@main",
 ]
 ci = [
     "appdirs==1.4.4",
@@ -89,7 +89,7 @@ base = [
     "networkx==3.5",
     "numpy==2.3.4",
     "packaging==25.0",
-    "pennylane>=0.44.0",
+    "pennylane2>=2.0.0.dev8",
     "pennylane-lightning>=0.44.0",
     "pennylane-sphinx-theme",
     "python-dateutil==2.9.0.post0",
@@ -109,7 +109,7 @@ base = [
 [project.urls]
 repository = "http://xanadu.ai"
 
-[project.entry-points."pennylane.plugins"]
+[project.entry-points."pennylane2.plugins"]
 "ionq.simulator" = "pennylane_ionq:SimulatorDevice"
 "ionq.qpu" = "pennylane_ionq:QPUDevice"
 

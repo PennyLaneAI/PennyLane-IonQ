@@ -46,6 +46,12 @@
 
 ### Breaking changes 💔
 
+* The plugin now targets PennyLane2 and inherits from `pennylane2.devices.Device`.
+  Import PennyLane as `pennylane2`; device registration uses `pennylane2.plugins`.
+  Execution uses circuit shots and supports preprocessing, broadcasting, shot vectors,
+  and separate jobs for circuits with different shot counts or mid-circuit measurements.
+  Device constructors no longer accept `shots`; configure shots on QNodes or scripts.
+
 * Support for Python 3.11 has been removed.
   [(#189)](https://github.com/PennyLaneAI/PennyLane-IonQ/pull/189)
 

@@ -16,9 +16,9 @@ Tests for the OpenQASM 3.0 serializer.
 """
 import pytest
 
-import pennylane as qp
-from pennylane.measurements import MidMeasureMP
-from pennylane.wires import Wires
+import pennylane2 as qp
+from pennylane2.ops import MidMeasure
+from pennylane2.wires import Wires
 
 from pennylane_ionq import GPI, GPI2, MS, XX, YY, ZZ
 from pennylane_ionq.qasm3 import operations_to_qasm3
@@ -52,7 +52,7 @@ class TestOperationsToQasm3:
 
     def test_mid_measure(self):
         """Mid-circuit measurements are recorded in the mcms register."""
-        ops = [qp.Hadamard(0), MidMeasureMP(Wires(0)), qp.PauliX(1)]
+        ops = [qp.Hadamard(0), MidMeasure(Wires(0)), qp.PauliX(1)]
         qasm = operations_to_qasm3(ops, wires=[0, 1])
         assert "bit[1] mcms;" in qasm
         assert "mcms[0] = measure q[0];" in qasm
@@ -62,7 +62,7 @@ class TestOperationsToQasm3:
     def test_mid_measure_reset(self):
         """A mid-circuit measurement with reset emits an explicit reset,
         enabling qubit reuse."""
-        ops = [qp.Hadamard(0), MidMeasureMP(Wires(0), reset=True), qp.PauliX(0)]
+        ops = [qp.Hadamard(0), MidMeasure(Wires(0), reset=True), qp.PauliX(0)]
         qasm = operations_to_qasm3(ops, wires=[0, 1])
         expected = "\n".join(
             [
@@ -84,9 +84,9 @@ class TestOperationsToQasm3:
         circuit order."""
         ops = [
             qp.Hadamard(0),
-            MidMeasureMP(Wires(0), reset=True),
+            MidMeasure(Wires(0), reset=True),
             qp.CNOT(wires=[0, 1]),
-            MidMeasureMP(Wires(1)),
+            MidMeasure(Wires(1)),
         ]
         qasm = operations_to_qasm3(ops, wires=[0, 1])
         expected = "\n".join(
@@ -107,16 +107,17 @@ class TestOperationsToQasm3:
 
     def test_postselect_raises(self):
         """Postselecting mid-circuit measurements are not supported."""
-        ops = [qp.Hadamard(0), MidMeasureMP(Wires(0), postselect=0)]
+        ops = [qp.Hadamard(0), MidMeasure(Wires(0), postselect=0)]
         with pytest.raises(NotImplementedError, match="postselection"):
             operations_to_qasm3(ops, wires=[0])
 
     def test_conditional_raises(self):
         """Classically controlled operations (qp.cond) are out of scope."""
-        with qp.tape.QuantumTape() as tape:
+        with qp.queuing.AnnotatedQueue() as _tape_queue:
             qp.Hadamard(0)
             m = qp.measure(0)
             qp.cond(m, qp.PauliX)(0)
+        tape = qp.tape.QuantumScript.from_queue(_tape_queue)
         with pytest.raises(ValueError):
             operations_to_qasm3(tape.operations, wires=[0])
 
@@ -152,7 +153,7 @@ class TestOperationsToQasm3:
     @pytest.mark.parametrize("gate_class", [XX, YY, ZZ])
     def test_plugin_ising_gates_decompose(self, gate_class):
         """The plugin's Ising gates serialize via their core-gate decomposition."""
-        ops = [gate_class(0.5, wires=[0, 1]), MidMeasureMP(Wires(0))]
+        ops = [gate_class(0.5, wires=[0, 1]), MidMeasure(Wires(0))]
         qasm = operations_to_qasm3(ops, wires=[0, 1])
         assert gate_class.__name__ not in qasm
         assert "mcms[0] = measure q[0];" in qasm
@@ -163,7 +164,7 @@ class TestOperationsToQasm3:
         ops = [
             GPI(0.5, wires=0),
             GPI2(0, wires=1),
-            MidMeasureMP(Wires(0), reset=True),
+            MidMeasure(Wires(0), reset=True),
             MS(0, 0.5, wires=[0, 1]),
         ]
         qasm = operations_to_qasm3(ops, wires=[0, 1], gateset="native")
@@ -182,7 +183,7 @@ class TestOperationsToQasm3:
 
     def test_custom_wire_labels(self):
         """Wire labels map to qubit indices by their position in wires."""
-        ops = [qp.Hadamard("b"), MidMeasureMP(Wires("a"))]
+        ops = [qp.Hadamard("b"), MidMeasure(Wires("a"))]
         qasm = operations_to_qasm3(ops, wires=["a", "b"])
         assert "h q[1];" in qasm
         assert "mcms[0] = measure q[0];" in qasm

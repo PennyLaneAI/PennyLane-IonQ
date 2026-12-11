@@ -52,8 +52,8 @@ analytic_devices = []
 # and hardware simulators.
 hw_devices = [SimulatorDevice, QPUDevice]
 
-# List of all device shortnames
-shortnames = [d.short_name for d in analytic_devices + hw_devices]
+# List of all device names
+device_names = [d.name for d in analytic_devices + hw_devices]
 
 
 # ==========================================================

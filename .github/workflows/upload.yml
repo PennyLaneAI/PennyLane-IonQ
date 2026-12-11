@@ -33,7 +33,7 @@ jobs:
           IONQ_API_KEY: ${{ secrets.IONQ_API_KEY }}
         run: |
           python -m pytest tests --tb=native
-          pl-device-test --device=ionq.simulator --tb=short --skip-ops --shots=10000
+          pl2-device-test --device=ionq.simulator --tb=short --skip-ops --shots=10000
 
       - name: Publish
         uses: pypa/gh-action-pypi-publish@release/v1

@@ -14,12 +14,12 @@
 """Tests for circuits that use the 'pauliexp' IonQ gate PennyLane"""
 
 import numpy as np
-import pennylane as qml
+import pennylane2 as qml
 import pytest
 import re
 
 from scipy.sparse import csr_matrix
-from pennylane.ops.op_math import Prod, SProd, Exp
+from pennylane2.ops.op_math import Prod, SProd, Exp
 
 from pennylane_ionq.exceptions import (
     ComplexEvolutionCoefficientsNotSupported,

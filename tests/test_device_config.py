@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Tests for device configuration (timeout, retry settings)"""
+
 from unittest.mock import Mock, patch
 
 from pennylane_ionq.device import IonQDevice
-
 
 FAKE_API_KEY = "ABC123"
 
@@ -25,21 +25,18 @@ class TestDeviceConfigInit:
 
     def test_accepts_timeout(self):
         """Test that IonQDevice accepts timeout parameter."""
-        dev = IonQDevice(wires=2, shots=100, api_key=FAKE_API_KEY, timeout=1800)
+        dev = IonQDevice(wires=2, api_key=FAKE_API_KEY, timeout=1800)
         assert dev.timeout == 1800
 
     def test_accepts_retry_config(self):
         """Test that IonQDevice accepts retry configuration."""
-        dev = IonQDevice(
-            wires=2, shots=100, api_key=FAKE_API_KEY,
-            max_retries=5, retry_delay=2.0
-        )
+        dev = IonQDevice(wires=2, api_key=FAKE_API_KEY, max_retries=5, retry_delay=2.0)
         assert dev.max_retries == 5
         assert dev.retry_delay == 2.0
 
     def test_default_config_is_none(self):
         """Test that IonQDevice has None defaults for optional config."""
-        dev = IonQDevice(wires=2, shots=100, api_key=FAKE_API_KEY)
+        dev = IonQDevice(wires=2, api_key=FAKE_API_KEY)
         assert dev.timeout is None
         assert dev.max_retries is None
         assert dev.retry_delay is None
@@ -59,8 +56,7 @@ class TestDeviceConfigPropagation:
         mock_job_class.return_value = mock_job
 
         dev = IonQDevice(
-            wires=2, shots=100, api_key=FAKE_API_KEY,
-            timeout=1800, max_retries=5, retry_delay=2.0
+            wires=2, api_key=FAKE_API_KEY, timeout=1800, max_retries=5, retry_delay=2.0
         )
         dev._submit_job()
 
@@ -79,7 +75,7 @@ class TestDeviceConfigPropagation:
         mock_job.data.value = {"0": 1.0}
         mock_job_class.return_value = mock_job
 
-        dev = IonQDevice(wires=2, shots=100, api_key=FAKE_API_KEY)
+        dev = IonQDevice(wires=2, api_key=FAKE_API_KEY)
         dev._submit_job()
 
         call_kwargs = mock_job_class.call_args[1]
