@@ -4,6 +4,21 @@ IonQ Devices
 The PennyLane-IonQ plugin provides the ability for PennyLane to access
 devices available via IonQ's online API.
 
+Execution uses the shots on each circuit. Set QNode shots with ``qp.set_shots``
+or pass ``shots`` when constructing a ``QuantumScript``. Device constructors do not
+accept ``shots``, and analytic execution is not supported. Batches with different
+shot counts are split into jobs with a common shot count, and results retain the
+original circuit order.
+Shot vectors return one result per shot partition.
+
+Supported operations and measurements are declared in ``pennylane_ionq/ionq.toml``.
+PennyLane builds the default preprocessing pipeline from these capabilities, using
+the operations for the selected ``qis`` or ``native`` gate set. This pipeline
+validates circuits and diagonalizes measurements before execution. QNodes and
+``qp.execute`` apply it automatically. When calling ``device.execute`` directly,
+first apply the pipeline returned by ``device.preprocess_transforms()`` and use
+its postprocessing function to reconstruct the results.
+
 Currently, access is available to two remote devices: one to access an ideal
 trapped-ion simulator and another to access to IonQ's trapped-ion QPUs.
 
@@ -18,17 +33,18 @@ Once the plugin has been installed, you can use this device directly in PennyLan
 
 .. code-block:: python
 
-    import pennylane as qml
+    import pennylane2 as qp
     from pennylane_ionq import ops
 
-    dev = qml.device("ionq.simulator", wires=2)
+    dev = qp.device("ionq.simulator", wires=2)
 
-    @qml.qnode(dev)
+    @qp.set_shots(1024)
+    @qp.qnode(dev)
     def circuit(x, y, z):
-        qml.RX(w, wires=0)
+        qp.RX(x, wires=0)
         ops.YY(y, wires=[0,1])
         ops.ZZ(z, wires=[0,1])
-        return qml.expval(qml.PauliZ(0))
+        return qp.expval(qp.PauliZ(0))
 
 Hardware noise model simulation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -38,7 +54,7 @@ of IonQ's trapped-ion QPUs. To enable a noise model, pass the ``noise_model`` pa
 
 .. code-block:: python
 
-    dev = qml.device("ionq.simulator", wires=2, noise_model="aria-1")
+    dev = qp.device("ionq.simulator", wires=2, noise_model="aria-1")
 
 Available noise models are ``"ideal"`` (default, noiseless), ``"harmony"``, ``"aria-1"``,
 ``"aria-2"``, ``"forte-1"``, and ``"forte-enterprise-1"``. For reproducible results, you can
@@ -46,7 +62,7 @@ also set a ``noise_seed``:
 
 .. code-block:: python
 
-    dev = qml.device("ionq.simulator", wires=2, noise_model="aria-1", noise_seed=42)
+    dev = qp.device("ionq.simulator", wires=2, noise_model="aria-1", noise_seed=42)
 
 See the `IonQ noise model documentation <https://docs.ionq.com/guides/simulation-with-noise-models>`_
 for details on each noise model.
@@ -64,16 +80,17 @@ installed, you can use this device directly in PennyLane by specifying ``"ionq.q
 
 .. code-block:: python
 
-    import pennylane as qml
+    import pennylane2 as qp
     from pennylane_ionq import ops
 
-    dev = qml.device("ionq.qpu", backend="aria-1", wires=2)
+    dev = qp.device("ionq.qpu", backend="aria-1", wires=2)
 
-    @qml.qnode(dev)
+    @qp.set_shots(1024)
+    @qp.qnode(dev)
     def circuit(x, y):
-        qml.XX(x, wires=[0, 1])
+        ops.XX(x, wires=[0, 1])
         ops.YY(y, wires=[0, 1])
-        return qml.expval(qml.PauliZ(0))
+        return qp.expval(qp.PauliZ(0))
 
 Both devices support the same set of operations.
 
@@ -84,13 +101,13 @@ Mid-circuit measurements and qubit reset
 ----------------------------------------
 
 Both devices support mid-circuit measurements via
-:func:`qp.measure <pennylane.measure>`. When a circuit contains a mid-circuit
+:func:`qp.measure <pennylane2.measure>`. When a circuit contains a mid-circuit
 measurement, the plugin converts it to an OpenQASM 3.0 program and submits it
 through IonQ's ``ionq.qasm3.v1`` job type instead of the flat gate-list format:
 
 .. code-block:: python
 
-    import pennylane as qp
+    import pennylane2 as qp
 
     dev = qp.device("ionq.simulator", wires=1)
 
@@ -109,13 +126,15 @@ The following restrictions apply:
 
 * Postselection (``qp.measure(0, postselect=1)``) is not supported.
 
-* Classically controlled operations (:func:`qp.cond <pennylane.cond>`) are not
-  supported. Apply :func:`qp.defer_measurements <pennylane.defer_measurements>`
+* Classically controlled operations (:func:`qp.cond <pennylane2.cond>`) are not
+  supported. Apply :func:`qp.defer_measurements <pennylane2.defer_measurements>`
   to the circuit (or use ``mcm_method="deferred"``) to convert conditionals to
   controlled gates.
 
-* Circuits with mid-circuit measurements must be submitted one at a time; they
-  cannot be part of a batch submission.
+* Mid-circuit measurement values cannot be returned as terminal measurements.
+
+* Circuits with mid-circuit measurements are submitted as separate QASM 3 jobs,
+  including when they appear in a batch.
 
 IonQ Operations
 ---------------

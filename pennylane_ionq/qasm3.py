@@ -18,11 +18,11 @@ Serialization of PennyLane operations to OpenQASM 3.0 programs for
 Adapted from ``pennylane.io.to_openqasm`` (PennyLane, Apache License 2.0).
 """
 
-from pennylane.devices.preprocess import decompose
-from pennylane.ops import MidMeasure
-from pennylane.tape import QuantumScript
-from pennylane.transforms import convert_to_numpy_parameters
-from pennylane.wires import Wires, WiresLike
+from pennylane2.core import QuantumScript
+from pennylane2.devices.preprocess import decompose
+from pennylane2.ops import MidMeasure
+from pennylane2.transforms import convert_to_numpy_parameters
+from pennylane2.wires import Wires, WiresLike
 
 OPENQASM_GATES = {
     "CNOT": "cx",

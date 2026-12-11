@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+from copy import deepcopy
 import numpy as np
 import pytest
 
 from pennylane_ionq import SimulatorDevice, QPUDevice
+from pennylane_ionq.device import IonQDevice
 
 np.random.seed(42)
 
@@ -35,9 +37,7 @@ U = np.array(
 U2 = np.array([[0, 1, 1, 1], [1, 0, 1, -1], [1, -1, 0, 1], [1, 1, -1, 0]]) / np.sqrt(3)
 
 # single qubit Hermitian observable
-A = np.array(
-    [[1.02789352, 1.61296440 - 0.3498192j], [1.61296440 + 0.3498192j, 1.23920938 + 0j]]
-)
+A = np.array([[1.02789352, 1.61296440 - 0.3498192j], [1.61296440 + 0.3498192j, 1.23920938 + 0j]])
 
 
 # ==========================================================
@@ -52,8 +52,8 @@ analytic_devices = []
 # and hardware simulators.
 hw_devices = [SimulatorDevice, QPUDevice]
 
-# List of all device shortnames
-shortnames = [d.short_name for d in analytic_devices + hw_devices]
+# List of all device names
+device_names = [d.name for d in analytic_devices + hw_devices]
 
 
 # ==========================================================
@@ -104,3 +104,15 @@ def requires_api():
     key = os.environ.get("IONQ_API_KEY", None)
     if key is None or not key:
         pytest.skip("Skipping test as API key is not available")
+
+
+@pytest.fixture
+def submitted_jobs(monkeypatch):
+    """Capture job payloads without submitting them to IonQ."""
+    jobs = []
+
+    def submit(device, payload):
+        jobs.append(deepcopy(payload))
+
+    monkeypatch.setattr(IonQDevice, "_submit_job", submit)
+    return jobs

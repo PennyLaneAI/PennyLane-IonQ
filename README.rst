@@ -55,7 +55,8 @@ Features
 Installation
 ============
 
-PennyLane-IonQ only requires PennyLane for use, no additional external frameworks are needed.
+This version of PennyLane-IonQ requires PennyLane2. It uses the ``pennylane2.devices.Device``
+interface and registers its devices with ``pennylane2``.
 The plugin can be installed via ``pip``:
 ::
 
@@ -106,9 +107,9 @@ You can instantiate the IonQ devices for PennyLane as follows:
 
 .. code-block:: python
 
-    import pennylane as qml
-    dev1 = qml.device('ionq.simulator', wires=2)
-    dev2 = qml.device('ionq.qpu', backend='aria-1', wires=2)
+    import pennylane2 as qp
+    dev1 = qp.device('ionq.simulator', wires=2)
+    dev2 = qp.device('ionq.qpu', backend='aria-1', wires=2)
 
 These devices can then be used just like other devices for the definition and evaluation of
 quantum circuits within PennyLane. For more details and ideas, see the

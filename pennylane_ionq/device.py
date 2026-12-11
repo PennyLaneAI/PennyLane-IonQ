@@ -20,29 +20,27 @@ This module contains the device class for constructing IonQ devices for PennyLan
 import inspect
 import logging
 import warnings
+from copy import deepcopy
+from pathlib import Path
 from time import sleep
 
 import numpy as np
-
-from pennylane import pauli_decompose, SparseHamiltonian
-from pennylane.devices import QubitDevice
-from pennylane.measurements import MidMeasureMP
-from pennylane.ops.op_math import Conditional, Exp, Sum, SProd
-from pennylane.ops import Identity, PauliX, PauliY, PauliZ
-from pennylane.ops.op_math.prod import Prod
-
-from pennylane.ops.op_math.linear_combination import LinearCombination
-from pennylane.resource import resources_from_tape
+from pennylane2 import SparseHamiltonian, pauli_decompose
+from pennylane2.core import CompilePipeline, transform
+from pennylane2.devices import Device, ExecutionConfig
+from pennylane2.devices.modifiers import simulator_tracking, single_tape_support
+from pennylane2.devices.preprocess import decompose
+from pennylane2.measurements import ProbabilityMP
+from pennylane2.ops import Identity, MidMeasure, PauliX, PauliY, PauliZ
+from pennylane2.ops.op_math import Conditional, Exp, LinearCombination, Prod, SProd, Sum
 
 from .api_client import Job, JobExecutionError, ResultsTypes
-from .qasm3 import operations_to_qasm3
 from .exceptions import (
-    CircuitIndexNotSetException,
     ComplexEvolutionCoefficientsNotSupported,
     NotSupportedEvolutionInstance,
     OperatorNotSupportedInEvolutionGateGenerator,
 )
-from ._version import __version__
+from .qasm3 import operations_to_qasm3
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -62,11 +60,11 @@ _qis_operation_map = {
     "RY": "ry",
     "RZ": "rz",
     "S": "s",
-    "S.inv": "si",
+    "Adjoint(S)": "si",
     "T": "t",
-    "T.inv": "ti",
+    "Adjoint(T)": "ti",
     "SX": "v",
-    "SX.inv": "vi",
+    "Adjoint(SX)": "vi",
     # Ising gates defined in this plugin for IonQ hardware
     "XX": "xx",
     "YY": "yy",
@@ -75,12 +73,22 @@ _qis_operation_map = {
     "IsingXX": "xx",
     "IsingYY": "yy",
     "IsingZZ": "zz",
+    # Handled in Python rather than serialized as IonQ gate-list entries.
+    "Identity": None,
+    "GlobalPhase": None,
+    "Barrier": None,
+    "MidMeasure": None,
 }
 
 _native_operation_map = {
     "GPI": "gpi",
     "GPI2": "gpi2",
     "MS": "ms",
+    # Handled in Python rather than serialized as IonQ gate-list entries.
+    "Identity": None,
+    "GlobalPhase": None,
+    "Barrier": None,
+    "MidMeasure": None,
 }
 
 _GATESET_OPS = {
@@ -92,8 +100,6 @@ PAULI_MAP = {"PauliX": "X", "PauliY": "Y", "PauliZ": "Z", "Identity": "I"}
 
 NO_ANALYTIC_MSG = "The ionq device does not support analytic expectation values."
 
-NO_RESULTS_MSG = "No results are available. Execute a circuit on the device first."
-
 NO_CONDITIONAL_MSG = (
     "Classically controlled operations (qp.cond) are not supported by the "
     "IonQ device. Apply qp.defer_measurements to the circuit (or use "
@@ -102,31 +108,138 @@ NO_CONDITIONAL_MSG = (
 
 
 def circuit_requires_qasm3(circuit):
-    """Whether a circuit must be submitted as an ``ionq.qasm3.v1`` job.
+    """Whether a preprocessed circuit contains measurements requiring OpenQASM 3."""
+    return any(isinstance(operation, MidMeasure) for operation in circuit.operations)
 
-    True for circuits containing a mid-circuit measurement (including
-    measurements with reset); these are not expressible as a flat
-    ``ionq.circuit.v1`` gate list and are submitted as an OpenQASM 3
-    program instead.
 
-    Args:
-        circuit (QuantumTape or Iterable[Operation]): a tape, or its operations
+@transform
+def _validate_circuit(circuit):
+    """Reject unsupported execution modes before submitting a job."""
+    if not circuit.shots:
+        raise ValueError(NO_ANALYTIC_MSG)
+    for operation in circuit.operations:
+        if isinstance(operation, Conditional):
+            raise ValueError(NO_CONDITIONAL_MSG)
+        if isinstance(operation, MidMeasure) and operation.postselect is not None:
+            raise NotImplementedError(
+                "Mid-circuit measurement with postselection is not supported on IonQ hardware."
+            )
+    if any(measurement.mv is not None for measurement in circuit.measurements):
+        raise ValueError("IonQ does not support returning mid-circuit measurement values.")
+    return (circuit,), lambda results: results[0]
+
+
+def _remove_trivial_terms(terms, coefficients):
+    """Removes all-identity (II..I) terms from the list of terms."""
+    filtered = [(t, c) for t, c in zip(terms, coefficients) if "X" in t or "Y" in t or "Z" in t]
+    if not filtered:
+        return [], []
+    terms, coefficients = zip(*filtered)
+    return list(terms), list(coefficients)
+
+
+def _decompose_evolution(operation, wires: list[int]) -> tuple[list[str], list[float]]:
+    """Decompose an Evolution gate's generator into IonQ Pauli terms and coefficients.
 
     Returns:
-        bool: whether the qasm3 submission path is required
-
-    Raises:
-        ValueError: if the circuit contains a classically controlled
-            operation (``qp.cond``), which is not supported
+        tuple: (terms, coefficients) where terms is a list of Pauli strings
+            and coefficients is a list of floats.
     """
-    operations = list(getattr(circuit, "operations", circuit))
-    if any(isinstance(operation, Conditional) for operation in operations):
-        raise ValueError(NO_CONDITIONAL_MSG)
-    return any(isinstance(operation, MidMeasureMP) for operation in operations)
+    ops = None
+    coefficients = None
+    generator = operation.generator()
+
+    if isinstance(generator, LinearCombination):
+        ops = []
+        coefficients = []
+        coeffs = generator.coeffs.tolist()
+        gen_ops = generator.ops
+        for coeff, gen_op in zip(coeffs, gen_ops):
+            scaled = coeff * gen_op
+            if isinstance(gen_op, (Sum, Prod, PauliX, PauliY, PauliZ, Identity)):
+                c, o = scaled.terms()
+                coefficients.extend(c)
+                ops.extend(o)
+            else:
+                op_wires = scaled.wires.tolist()
+                decomp = pauli_decompose(scaled.matrix(), wire_order=op_wires, pauli=False)
+                coefficients.extend(decomp.coeffs.tolist())
+                ops.extend(decomp.ops)
+    elif isinstance(generator, SparseHamiltonian):
+        decomp = pauli_decompose(generator.H.toarray(), wire_order=wires, pauli=False)
+        ops = decomp.ops
+        coefficients = decomp.coeffs.tolist()
+    elif isinstance(generator, SProd):
+        if isinstance(generator.base, (PauliX, PauliY, PauliZ, Identity)):
+            ops = [generator.base]
+            coefficients = [generator.scalar]
+        elif isinstance(generator.base, (Sum, Prod)):
+            base_coeffs, base_ops = generator.base.terms()
+            coefficients = [generator.scalar * float(c) for c in base_coeffs]
+            ops = base_ops
+        elif isinstance(generator.base, Exp):
+            decomp = pauli_decompose(generator.matrix(), wire_order=wires, pauli=False)
+            ops = decomp.ops
+            coefficients = decomp.coeffs.tolist()
+
+    if ops is None:
+        raise NotSupportedEvolutionInstance()
+
+    if any(isinstance(c, complex) for c in coefficients):
+        raise ComplexEvolutionCoefficientsNotSupported()
+
+    terms = _operations_to_ionq_pauli_names(ops, wires)
+    return terms, coefficients
 
 
-class IonQDevice(QubitDevice):
+def _map_operand_to_term(operand):
+    try:
+        return PAULI_MAP[operand.name]
+    except KeyError as exc:
+        supported = ", ".join(PAULI_MAP.keys())
+        raise KeyError(
+            f"Operand {operand.name} is not supported for Evolution gate. "
+            f"Supported operands: {supported}."
+        ) from exc
+
+def _join_terms(terms, wires):
+    """Pennylane uses big-endian ordering, IonQ uses little-endian ordering."""
+    big_endian_term = "".join(terms.get(wire, "I") for wire in wires)
+    little_endian_term = big_endian_term[::-1]
+    return little_endian_term
+
+def _operations_to_ionq_pauli_names(ops, wires) -> list[str]:
+    """Converts a list of operations to a list of IonQ compatible Pauli matrix names."""
+
+    ionq_terms = []
+    for op in ops:
+        terms = {}
+        if isinstance(op, Prod):
+            for operand in op.operands:
+                term_name = _map_operand_to_term(operand)
+                term_wire = operand.wires[0]
+                terms[term_wire] = term_name
+            ionq_terms.append(_join_terms(terms, wires))
+        elif isinstance(op, (PauliX, PauliY, PauliZ)):
+            term_name = _map_operand_to_term(op)
+            term_wire = op.wires[0]
+            terms[term_wire] = term_name
+            ionq_terms.append(_join_terms(terms, wires))
+        elif isinstance(op, Identity):
+            ionq_terms.append(_join_terms(terms, wires))
+        else:
+            raise OperatorNotSupportedInEvolutionGateGenerator(
+                f"Unsupported operator in generator of Evolution gate: {op}"
+            )
+    return ionq_terms
+
+
+@simulator_tracking
+@single_tape_support
+class IonQDevice(Device):
     r"""IonQ device for PennyLane.
+
+    Set finite shots on the QNode with ``qp.set_shots`` or on each input script.
 
     Args:
         wires (int or Iterable[Number, str]]): Number of wires to initialize the device with,
@@ -141,9 +254,6 @@ class IonQDevice(QubitDevice):
     Kwargs:
         target (str): the target device, either ``"simulator"`` or ``"qpu"``. Defaults to ``simulator``.
         gateset (str): the target gateset, either ``"qis"`` or ``"native"``. Defaults to ``qis``.
-        shots (int, list[int], None): Number of circuit evaluations/random samples used to estimate
-            expectation values of observables. Defaults to None.
-            If a list of integers is passed, the circuit evaluations are batched over the list of shots.
         job_name (str | None): Optional job name. Defaults to None.
         api_key (str): The IonQ API key. If not provided, the environment
             variable ``IONQ_API_KEY`` is used.
@@ -182,22 +292,9 @@ class IonQDevice(QubitDevice):
     """
 
     # pylint: disable=too-many-instance-attributes
-    name = "IonQ PennyLane plugin"
-    short_name = "ionq"
-    pennylane_requires = ">=0.44.0"
-    version = __version__
-    author = "Xanadu Inc."
+    name = "ionq"
 
-    _capabilities = {
-        "model": "qubit",
-        "tensor_observables": True,
-        "inverse_operations": True,
-        "supports_mid_measure": True,
-    }
-
-    # Note: unlike QubitDevice, IonQ does not support QubitUnitary,
-    # and therefore does not support the Hermitian observable.
-    observables = {"PauliX", "PauliY", "PauliZ", "Hadamard", "Identity", "Prod"}
+    config_filepath = str(Path(__file__).with_name("ionq.toml"))
 
     # pylint: disable=too-many-arguments
     NOISE_MODELS = {
@@ -215,7 +312,6 @@ class IonQDevice(QubitDevice):
         *,
         target="simulator",
         gateset="qis",
-        shots=None,
         job_name=None,
         api_key=None,
         compilation=None,
@@ -255,10 +351,15 @@ class IonQDevice(QubitDevice):
             )
             memory = False
 
-        super().__init__(wires=wires, shots=shots)
-        self._current_circuit_index = None
+        super().__init__(wires=wires)
         self.job_name = job_name
         self.target = target
+        if self.target == "qpu":
+            warnings.warn(
+                "The ionq_qpu backend is deprecated. Defaulting to ionq_qpu.aria-1.",
+                UserWarning,
+                stacklevel=2,
+            )
         self.api_key = api_key
         self.gateset = gateset
         self.compilation = compilation
@@ -270,295 +371,178 @@ class IonQDevice(QubitDevice):
         self.dry_run = dry_run
         self.metadata = metadata
         self._operation_map = _GATESET_OPS[gateset]
-        self.histograms = []
-        self.memory_results = None
-        self._samples = None
+        # different gateset option leads to different instance capabilities
+        self.capabilities = deepcopy(self.capabilities)
+        self.capabilities.operations = {
+            name: properties
+            for name, properties in self.capabilities.operations.items()
+            if name in self._operation_map
+        }
 
         # API client configuration.
         self.timeout = timeout
         self.max_retries = max_retries
         self.retry_delay = retry_delay
 
-        self.reset()
+    @property
+    def num_wires(self):
+        """Number of physical qubits allocated to this device."""
+        return len(self.wires)
 
-    def batch_transform(self, circuit):
-        """Apply a batch transform for preprocessing a circuit prior to execution."""
-
-        if not circuit.shots:
-            raise ValueError(NO_ANALYTIC_MSG)
-        return super().batch_transform(circuit)
-
-    def reset(self, circuits_array_length=1):
-        """Reset the device"""
-        self._current_circuit_index = None
-        self._samples = None
-        self.histograms = []
-        self.memory_results = None
-        self.input = {
-            "qubits": self.num_wires,
-            "gateset": self.gateset,
-        }
-        if circuits_array_length > 1:
-            self.input["circuits"] = [{"circuit": []} for _ in range(circuits_array_length)]
-        else:
-            self.input["circuit"] = []
-        self.job = {
-            "type": ("ionq.multi-circuit.v1" if circuits_array_length > 1 else "ionq.circuit.v1"),
-            "input": self.input,
-            "backend": self.target,
-        }
-        if self.shots is not None:
-            self.job["shots"] = self.shots
-        if self.job_name is not None:
-            self.job["name"] = self.job_name
-        if self.dry_run:
-            self.job["dry_run"] = self.dry_run
-        if self.noise_model is not None:
-            noise = {"model": self.noise_model}
-            if self.noise_seed is not None:
-                noise["seed"] = self.noise_seed
-            self.job["noise"] = noise
-        if self.metadata is not None:
-            self.job["metadata"] = self.metadata
-        if self.compilation is not None:
-            self.job["settings"] = {"compilation": self.compilation}
-        if self.error_mitigation is not None:
-            if "settings" not in self.job:
-                self.job["settings"] = {}
-            self.job["settings"]["error_mitigation"] = self.error_mitigation
-        if self.job["backend"] == "qpu":
-            self.job["backend"] = "qpu.aria-1"
+    def preprocess_transforms(
+        self, execution_config: ExecutionConfig | None = None
+    ) -> CompilePipeline:
+        """Extend the capabilities-based pipeline with IonQ execution constraints."""
+        execution_config = execution_config or self.setup_execution_config()
+        if execution_config.mcm_config.postselect_mode is not None:
             warnings.warn(
-                "The ionq_qpu backend is deprecated. Defaulting to ionq_qpu.aria-1.",
-                UserWarning,
-                stacklevel=2,
-            )
-
-    def set_current_circuit_index(self, circuit_index):
-        """Sets the index of the current circuit for which operations are applied upon.
-        In case of multiple circuits being submitted via batch_execute method
-        self._current_circuit_index tracks the index of the current circuit.
-        """
-        self._current_circuit_index = circuit_index
-
-    def batch_execute(self, circuits, postselect_mode=None):
-        """Execute a batch of quantum circuits on the device.
-
-        The circuits are represented by tapes, and they are executed one-by-one using the
-        device's ``execute`` method. The results are collected in a list.
-
-        Args:
-            circuits (list[~.tape.QuantumTape]): circuits to execute on the device
-            postselect_mode (str | None): passed by PennyLane for devices that
-                support mid-circuit measurements; postselection is not
-                supported on IonQ hardware, so the argument has no effect and
-                a ``UserWarning`` is raised if it is explicitly set
-
-        Returns:
-            list[array[float]]: list of measured value(s)
-        """
-        if postselect_mode is not None:
-            warnings.warn(
-                "'postselect_mode' is ignored: postselection is not supported " "on IonQ hardware.",
+                "'postselect_mode' is ignored: postselection is not supported on IonQ hardware.",
                 UserWarning,
             )
+        program = super().preprocess_transforms(execution_config)
+
+        # The default decomposition currently skips initial state preparation.
+        # IonQ needs it decomposed into gates, as declared in the capabilities.
+        for bound_transform in program:
+            if bound_transform.tape_transform is decompose.tape_transform:
+                bound_transform.kwargs["skip_initial_state_prep"] = (
+                    self.capabilities.initial_state_prep
+                )
+
+        # Deferred conditionals must become controlled gates before validation.
+        validation_index = int(execution_config.mcm_config.mcm_method == "deferred")
+        program.insert(validation_index, _validate_circuit)
+        return program
+
+    def execute(self, circuits, execution_config=None):
+        """Execute preprocessed scripts, using the shots specified on each script.
+
+        Input scripts must already be validated and have computational-basis
+        measurements. QNodes and ``qp.execute`` apply preprocessing automatically.
+
+        IonQ requires a common shot count for all circuits in one job. Circuits
+        with different total shots are submitted in separate jobs, as are QASM 3
+        circuits, which require single-circuit jobs. Results retain input order.
+        """
+        circuits = tuple(circuits)
+        groups = {}
+        for index, circuit in enumerate(circuits):
+            qasm3_index = index if circuit_requires_qasm3(circuit) else None
+            key = (circuit.shots.total_shots, qasm3_index)
+            groups.setdefault(key, []).append((index, circuit))
+
+        results = [None] * len(circuits)
+        for group in groups.values():
+            batch_results = self._execute_batch([circuit for _, circuit in group])
+            for (index, _), result in zip(group, batch_results):
+                results[index] = result
+        return tuple(results)
+
+    def _execute_batch(self, circuits):
+        """Submit one IonQ job and process each circuit's measurements."""
         if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(  # pragma: no cover
-                """Entry with args=(circuits=%s) called by=%s""",
+            logger.debug(
+                "Entry with args=(circuits=%s) called by=%s",
                 circuits,
                 "::L".join(
                     str(i) for i in inspect.getouterframes(inspect.currentframe(), 2)[1][1:3]
                 ),
             )
 
-        requires_qasm3 = False
-        if any(circuit_requires_qasm3(circuit) for circuit in circuits):
-            if len(circuits) != 1:
-                raise ValueError(
-                    "Mid-circuit measurement and reset require a single-circuit "
-                    "job; submit these circuits one at a time."
-                )
-            requires_qasm3 = True
-
-        self.reset(circuits_array_length=len(circuits))
-
-        # Use tape-level shots if device shots are not set
-        tape_shots = circuits[0].shots.total_shots if circuits[0].shots else None
-        if self.shots is None and tape_shots is not None:
-            self.job["shots"] = tape_shots  # pylint: disable=access-member-before-definition
-
-        if not requires_qasm3:
-            for circuit_index, circuit in enumerate(circuits):
-                self.check_validity(circuit.operations, circuit.observables)
-                self.batch_apply(
-                    circuit.operations,
-                    rotations=self._get_diagonalizing_gates(circuit),
-                    circuit_index=circuit_index,
-                )
-        else:
-            # Only single-circuit submission is supported for qasm3
-            circuit = circuits[0]
-            self.check_validity(circuit.operations, circuit.observables)
-            self._apply_qasm3(
-                list(circuit.operations) + list(self._get_diagonalizing_gates(circuit))
-            )
-
-        self._submit_job()
-
+        payload = self._serialize_job(circuits)
+        job_results = self._submit_job(payload)
         if self.dry_run:
             return [[] for _ in circuits]
+        return [
+            self._process_measurements(circuit, result)
+            for circuit, result in zip(circuits, job_results, strict=True)
+        ]
 
-        original_shots = self.shots  # pylint: disable=access-member-before-definition
-        original_shot_vector = self._shot_vector  # pylint: disable=access-member-before-definition
-
-        results = []
-        for circuit_index, circuit in enumerate(circuits):
-            self.set_current_circuit_index(circuit_index)
-            if self.shots is None and circuit.shots:
-                self._shot_vector = circuit.shots.shot_vector
-                self.shots = circuit.shots.total_shots
-            self._samples = self.generate_samples()
-
-            # compute the required statistics
-            if self._shot_vector is not None:
-                result = self.shot_vec_statistics(circuit)
-            else:
-                result = self.statistics(circuit)
-                single_measurement = len(circuit.measurements) == 1
-
-                result = result[0] if single_measurement else tuple(result)
-
-            self.set_current_circuit_index(None)
-            self._samples = None
-            results.append(result)
-
-        self.shots = original_shots
-        self._shot_vector = original_shot_vector
-
-        # increment counter for number of executions of qubit device
-        self._num_executions += 1
-
-        if self.tracker.active:
-            for circuit in circuits:
-                tape_resources = resources_from_tape(circuit)
-
-                self.tracker.update(
-                    executions=1,
-                    shots=self._shots,
-                    results=results,
-                    resources=tape_resources,
+    def _process_measurements(self, circuit, result):
+        """Process one circuit's histogram or shotwise results without retaining them."""
+        probabilities = None if self.memory else self._histogram_to_probabilities(result)
+        samples = (
+            result
+            if self.memory
+            else self._generate_samples(probabilities, circuit.shots.total_shots)
+        )
+        partitions = []
+        for shot_range in circuit.shots.bins():
+            measurements = tuple(
+                (
+                    self._marginal_probabilities(probabilities, measurement.wires)
+                    if isinstance(measurement, ProbabilityMP)
+                    and not self.memory
+                    and not circuit.shots.has_partitioned_shots
+                    else measurement.process_samples(samples, self.wires, shot_range=shot_range)
                 )
+                for measurement in circuit.measurements
+            )
+            partitions.append(measurements[0] if len(measurements) == 1 else measurements)
+        return tuple(partitions) if circuit.shots.has_partitioned_shots else partitions[0]
 
-            self.tracker.update(batches=1, batch_len=len(circuits))
-            self.tracker.record()
-
-        return results
-
-    def batch_apply(self, operations, circuit_index, **kwargs):
-        "Apply circuit operations when submitting for execution a batch of circuits."
-
-        rotations = kwargs.pop("rotations", [])
-
-        if len(operations) == 0 and len(rotations) == 0:
-            warnings.warn("Circuit is empty. Empty circuits return failures. Submitting anyway.")
-
-        for operation in operations:
-            self._apply_operation(operation, circuit_index)
-
-        # diagonalize observables
-        for operation in rotations:
-            self._apply_operation(operation, circuit_index)
-
-    @property
-    def operations(self):
-        """Get the supported set of operations.
-
-        Returns:
-            set[str]: the set of PennyLane operation names the device supports
-        """
-        return set(self._operation_map.keys())
-
-    @property
-    def stopping_condition(self):
-        """Callable: Returns the stopping condition for the device.
-
-        Extends the default to accept mid-circuit measurements, which are
-        submitted via the qasm3 path. Classically controlled operations
-        (``qp.cond``) are also accepted here so that they reach the device
-        intact and are rejected with a clear error instead of a failed
-        decomposition.
-        """
-
-        def accepts_obj(obj):
-            if isinstance(obj, MidMeasureMP):
-                return True
-            if isinstance(obj, Conditional):
-                return accepts_obj(obj.base)
-            return self.supports_operation(obj.name)
-
-        return accepts_obj
-
-    def apply(self, operations, **kwargs):
-        """Implementation of QubitDevice abstract method apply."""
-
-        self.reset()
-        rotations = kwargs.pop("rotations", [])
-
-        if len(operations) == 0 and len(rotations) == 0:
-            warnings.warn("Circuit is empty. Empty circuits return failures. Submitting anyway.")
-
-        if circuit_requires_qasm3(operations):
-            self._apply_qasm3(list(operations) + list(rotations))
+    def _serialize_job(self, circuits):
+        """Build one IonQ payload for circuits grouped by shots and submission format."""
+        qasm3 = circuit_requires_qasm3(circuits[0])
+        job_input = {"qubits": self.num_wires}
+        if qasm3:
+            circuit = circuits[0]
+            job_type = "ionq.qasm3.v1"
+            job_input["data"] = operations_to_qasm3(
+                circuit.operations,
+                wires=self.wires,
+                gateset=self.gateset,
+            )
         else:
-            for operation in operations:
-                self._apply_operation(operation)
+            job_input["gateset"] = self.gateset
+            serialized = [{"circuit": self._serialize_circuit(circuit)} for circuit in circuits]
+            if len(serialized) == 1:
+                job_type = "ionq.circuit.v1"
+                job_input.update(serialized[0])
+            else:
+                job_type = "ionq.multi-circuit.v1"
+                job_input["circuits"] = serialized
 
-            # diagonalize observables
-            for operation in rotations:
-                self._apply_operation(operation)
-
-        self._submit_job()
-
-    def _apply_qasm3(self, operations):
-        """Turns the job prepared by ``reset`` into an ``ionq.qasm3.v1`` job.
-
-        Job-level fields (shots, name, noise, settings, metadata, ...) are kept
-        as assembled by ``reset``; only the type and input are replaced.
-        """
-        self.input = {
-            "qubits": self.num_wires,
-            "data": operations_to_qasm3(operations, wires=self.wires, gateset=self.gateset),
+        payload = {
+            "type": job_type,
+            "input": job_input,
+            "backend": "qpu.aria-1" if self.target == "qpu" else self.target,
+            "shots": circuits[0].shots.total_shots,
         }
-        self.job["type"] = "ionq.qasm3.v1"
-        self.job["input"] = self.input
+        if self.job_name is not None:
+            payload["name"] = self.job_name
+        if self.dry_run:
+            payload["dry_run"] = self.dry_run
+        if self.noise_model is not None:
+            noise = {"model": self.noise_model}
+            if self.noise_seed is not None:
+                noise["seed"] = self.noise_seed
+            payload["noise"] = noise
+        if self.metadata is not None:
+            payload["metadata"] = self.metadata
 
-        settings = dict(self.job.get("settings") or {})
-        compilation = dict(settings.get("compilation") or {})
-        settings["compilation"] = compilation
-        self.job["settings"] = settings
+        settings = {}
+        if self.compilation is not None or qasm3:
+            settings["compilation"] = dict(self.compilation or {})
+        if self.error_mitigation is not None:
+            settings["error_mitigation"] = self.error_mitigation
+        if settings:
+            payload["settings"] = settings
+        return payload
 
-    def _apply_operation(self, operation, circuit_index=0):
-        """Applies operations to the internal device state.
+    def _serialize_circuit(self, circuit):
+        """Serialize the preprocessed operations as IonQ gates."""
+        if not circuit.operations:
+            warnings.warn("Circuit is empty. Empty circuits return failures. Submitting anyway.")
+        return [
+            gate
+            for operation in circuit.operations
+            if (gate := self._serialize_operation(operation)) is not None
+        ]
 
-        Args:
-            operation (.Operation): operation to apply on the device
-            circuit_index: index of the circuit to apply operation to
-        """
-        wires = self.map_wires(operation.wires).tolist()
-        if operation.name == "Evolution":
-            self._apply_evolution_operation(operation, circuit_index, wires)
-        else:
-            self._apply_simple_operation(operation, circuit_index, wires)
+    def _serialize_evolution(self, operation, wires):
+        """Serialize an Evolution operation as an IonQ pauliexp gate.
 
-    def _append_gate(self, gate, circuit_index):
-        """Appends a gate dict to the appropriate circuit in the input payload."""
-        if "circuits" in self.input:
-            self.input["circuits"][circuit_index]["circuit"].append(gate)
-        else:
-            self.input["circuit"].append(gate)
-
-    def _apply_evolution_operation(self, operation, circuit_index, wires):
-        """Applies Evolution operations to the internal device state.
         The number of steps argument for Evolution gate will be ignored even if provided because
         IonQ implements hardware-efficient approximate compilation schemes for pauliexp gates.
         """
@@ -569,8 +553,8 @@ class IonQDevice(QubitDevice):
             UserWarning,
         )
         name = operation.name
-        terms, coefficients = self._decompose_evolution(operation, wires)
-        terms, coefficients = self._remove_trivial_terms(terms, coefficients)
+        terms, coefficients = _decompose_evolution(operation, wires)
+        terms, coefficients = _remove_trivial_terms(terms, coefficients)
         if len(terms) > 0:
             gate = {"gate": self._operation_map[name]}
             gate["targets"] = wires
@@ -582,10 +566,17 @@ class IonQDevice(QubitDevice):
             gate["coefficients"] = [
                 np.sign(operation.param) * (-1) * float(v) for v in coefficients
             ]
-            self._append_gate(gate, circuit_index)
+            return gate
+        return None
 
-    def _apply_simple_operation(self, operation, circuit_index, wires):
-        """Applies regular operations (gates) to the internal device state."""
+    def _serialize_operation(self, operation):
+        """Return an IonQ gate dictionary, omitting operations with no physical effect."""
+        if operation.name in {"Identity", "GlobalPhase", "Barrier"}:
+            return None
+        wires = self.wires.indices(operation.wires)
+        if operation.name == "Evolution":
+            return self._serialize_evolution(operation, wires)
+
         name = operation.name
         params = operation.parameters
         gate = {"gate": self._operation_map[name]}
@@ -620,111 +611,10 @@ class IonQDevice(QubitDevice):
                 gate["phase"] = float(params[0])
         elif params:
             gate["rotation"] = float(params[0])
-        self._append_gate(gate, circuit_index)
+        return gate
 
-    def _remove_trivial_terms(self, terms, coefficients):
-        """Removes all-identity (II..I) terms from the list of terms."""
-        filtered = [(t, c) for t, c in zip(terms, coefficients) if "X" in t or "Y" in t or "Z" in t]
-        if not filtered:
-            return [], []
-        terms, coefficients = zip(*filtered)
-        return list(terms), list(coefficients)
-
-    def _decompose_evolution(self, operation, wires: list[int]) -> tuple[list[str], list[float]]:
-        """Decompose an Evolution gate's generator into IonQ Pauli terms and coefficients.
-
-        Returns:
-            tuple: (terms, coefficients) where terms is a list of Pauli strings
-                and coefficients is a list of floats.
-        """
-        ops = None
-        coefficients = None
-        generator = operation.generator()
-
-        if isinstance(generator, LinearCombination):
-            ops = []
-            coefficients = []
-            coeffs = generator.coeffs.tolist()
-            gen_ops = generator.ops
-            for coeff, gen_op in zip(coeffs, gen_ops):
-                scaled = coeff * gen_op
-                if isinstance(gen_op, (Sum, Prod, PauliX, PauliY, PauliZ, Identity)):
-                    c, o = scaled.terms()
-                    coefficients.extend(c)
-                    ops.extend(o)
-                else:
-                    op_wires = scaled.wires.tolist()
-                    decomp = pauli_decompose(scaled.matrix(), wire_order=op_wires, pauli=False)
-                    coefficients.extend(decomp.coeffs.tolist())
-                    ops.extend(decomp.ops)
-        elif isinstance(generator, SparseHamiltonian):
-            decomp = pauli_decompose(generator.H.toarray(), wire_order=wires, pauli=False)
-            ops = decomp.ops
-            coefficients = decomp.coeffs.tolist()
-        elif isinstance(generator, SProd):
-            if isinstance(generator.base, (PauliX, PauliY, PauliZ, Identity)):
-                ops = [generator.base]
-                coefficients = [generator.scalar]
-            elif isinstance(generator.base, (Sum, Prod)):
-                base_coeffs, base_ops = generator.base.terms()
-                coefficients = [generator.scalar * float(c) for c in base_coeffs]
-                ops = base_ops
-            elif isinstance(generator.base, Exp):
-                decomp = pauli_decompose(generator.matrix(), wire_order=wires, pauli=False)
-                ops = decomp.ops
-                coefficients = decomp.coeffs.tolist()
-
-        if ops is None:
-            raise NotSupportedEvolutionInstance()
-
-        if any(isinstance(c, complex) for c in coefficients):
-            raise ComplexEvolutionCoefficientsNotSupported()
-
-        terms = self._operations_to_ionq_pauli_names(ops, wires)
-        return terms, coefficients
-
-    def _operations_to_ionq_pauli_names(self, ops, wires) -> list[str]:
-        """Converts a list of operations to a list of IonQ compatible Pauli matrix names."""
-
-        def map_operand_to_term(operand):
-            try:
-                return PAULI_MAP[operand.name]
-            except KeyError as exc:
-                supported = ", ".join(PAULI_MAP.keys())
-                raise KeyError(
-                    f"Operand {operand.name} is not supported for Evolution gate. "
-                    f"Supported operands: {supported}."
-                ) from exc
-
-        def join_terms(terms, wires):
-            """Pennylane uses big-endian ordering, IonQ uses little-endian ordering."""
-            big_endian_term = "".join(terms.get(wire, "I") for wire in wires)
-            little_endian_term = big_endian_term[::-1]
-            return little_endian_term
-
-        ionq_terms = []
-        for op in ops:
-            terms = {}
-            if isinstance(op, Prod):
-                for operand in op.operands:
-                    term_name = map_operand_to_term(operand)
-                    term_wire = operand.wires[0]
-                    terms[term_wire] = term_name
-                ionq_terms.append(join_terms(terms, wires))
-            elif isinstance(op, (PauliX, PauliY, PauliZ)):
-                term_name = map_operand_to_term(op)
-                term_wire = op.wires[0]
-                terms[term_wire] = term_name
-                ionq_terms.append(join_terms(terms, wires))
-            elif isinstance(op, Identity):
-                ionq_terms.append(join_terms(terms, wires))
-            else:
-                raise OperatorNotSupportedInEvolutionGateGenerator(
-                    f"Unsupported operator in generator of Evolution gate: {op}"
-                )
-        return ionq_terms
-
-    def _submit_job(self):
+    def _submit_job(self, payload):
+        """Return one histogram or binary sample array per circuit in a serialized job."""
         job = Job(
             api_key=self.api_key,
             timeout=self.timeout,
@@ -733,10 +623,10 @@ class IonQDevice(QubitDevice):
         )
 
         # send job for execution
-        job.manager.create(**self.job)
+        job.manager.create(**payload)
 
         if self.dry_run:
-            return
+            return []
 
         # retrieve results
         while not job.is_complete:
@@ -749,7 +639,7 @@ class IonQDevice(QubitDevice):
 
         if self.memory:
             # Shotwise outputs using memory
-            if self.job.get("type") == "ionq.multi-circuit.v1":
+            if payload["type"] == "ionq.multi-circuit.v1":
                 # Multi-circuit job shots:
                 # ------------------------
                 # Parent job only carries aggregated probabilities;
@@ -764,30 +654,25 @@ class IonQDevice(QubitDevice):
             for job_id in job_ids:
                 job.manager.get(resource_id=job_id, params=params, results_type=ResultsTypes.SHOTS)
                 memory_results.append(self._shotwise_to_samples(job.data.value))
-            self.memory_results = memory_results
-        else:
-            job.manager.get(
-                resource_id=job.id.value, params=params, results_type=ResultsTypes.PROBS
-            )
+            return memory_results
+        job.manager.get(resource_id=job.id.value, params=params, results_type=ResultsTypes.PROBS)
 
-            # The returned job histogram is of the form
-            # dict[str, float], and maps the computational basis
-            # state (as a base-10 integer string) to the probability
-            # as a floating point value between 0 and 1.
-            # e.g., {"0": 0.413, "9": 0.111, "17": 0.476}
-            some_inner_value = next(iter(job.data.value.values()))
-            if isinstance(some_inner_value, dict):
-                self.histograms = list(job.data.value.values())
-            else:
-                self.histograms = [job.data.value]
+        # The returned job histogram is of the form
+        # dict[str, float], and maps the computational basis
+        # state (as a base-10 integer string) to the probability
+        # as a floating point value between 0 and 1.
+        # e.g., {"0": 0.413, "9": 0.111, "17": 0.476}
+        some_inner_value = next(iter(job.data.value.values()))
+        if isinstance(some_inner_value, dict):
+            return list(job.data.value.values())
+        return [job.data.value]
 
     def _shotwise_to_samples(self, raw_shots):
         """Convert IonQ API shotwise results into PennyLane binary samples.
 
         The API encodes each shot as a basis-state integer using little-endian
-        ordering, like the histogram keys. ``states_to_binary`` places the least
-        significant bit last, so reversing the bit axis yields rows in the
-        big-endian wire ordering expected by PennyLane.
+        ordering, like the histogram keys. The least significant bit corresponds
+        to the first device wire.
 
         Args:
             raw_shots (list[str]): one little-endian basis-state integer per shot.
@@ -796,40 +681,10 @@ class IonQDevice(QubitDevice):
             array[int]: binary samples of shape ``(shots, num_wires)``.
         """
         basis_states = np.fromiter((int(s) for s in raw_shots), dtype=np.int64)
-        return QubitDevice.states_to_binary(basis_states, self.num_wires)[:, ::-1]
+        return ((basis_states[:, None] >> np.arange(self.num_wires)) & 1).astype(int)
 
-    def _current_circuit_results(self, results):
-        """Select the entry of the current circuit from per-circuit results.
-
-        Args:
-            results (list): one results entry per submitted circuit, i.e.
-                ``self.histograms`` or ``self.memory_results``.
-
-        Returns:
-            the entry belonging to ``self._current_circuit_index``
-
-        Raises:
-            ValueError: if no results are available
-            CircuitIndexNotSetException: if several circuits were submitted but no
-                circuit index is set
-        """
-        if not results:
-            raise ValueError(NO_RESULTS_MSG)
-
-        if self._current_circuit_index is None and len(results) > 1:
-            raise CircuitIndexNotSetException()
-
-        return results[self._current_circuit_index or 0]
-
-    @property
-    def prob(self):
-        """array[float]: Array of computational basis state probabilities
-        computed from the histogram returned by the API. Returns ``None`` if no
-        histogram is available, i.e., if no job has been submitted or if the
-        device uses shotwise results (``memory=True``).
-        """
-        histogram = self._current_circuit_results(self.histograms)
-
+    def _histogram_to_probabilities(self, histogram):
+        """Convert a sparse little-endian histogram to normalized PennyLane probabilities."""
         # The IonQ API returns basis states using little-endian ordering.
         # Here, we rearrange the states to match the big-endian ordering
         # expected by PennyLane.
@@ -846,16 +701,22 @@ class IonQDevice(QubitDevice):
 
         return prob_array
 
-    def probability(self, wires=None, shot_range=None, bin_size=None):
+    def _marginal_probabilities(self, probabilities, wires):
+        """Marginalize a probability array in the requested measurement wire order."""
         wires = wires or self.wires
+        axes = self.wires.indices(wires)
+        inactive = tuple(axis for axis in range(self.num_wires) if axis not in axes)
+        marginal = probabilities.reshape([2] * self.num_wires).sum(axis=inactive)
+        return marginal.transpose(np.argsort(np.argsort(axes))).reshape(-1)
 
-        if self.memory or shot_range is not None or bin_size is not None:
-            if self._samples is None:
-                raise ValueError(NO_RESULTS_MSG)
-            return self.estimate_probability(wires=wires, shot_range=shot_range, bin_size=bin_size)
+    def _generate_samples(self, probabilities, shots):
+        """Draw samples from the current circuit's probability array."""
+        samples = np.random.choice(2**self.num_wires, size=shots, p=probabilities)
+        return self._states_to_binary(samples)
 
-        # Use the histogram returned by the API.
-        return self.marginal_prob(self.prob, wires)
+    def _states_to_binary(self, states):
+        """Convert big-endian basis states to rows in device wire order."""
+        return ((states[:, None] >> np.arange(self.num_wires - 1, -1, -1)) & 1).astype(int)
 
 
 class SimulatorDevice(IonQDevice):
@@ -872,11 +733,6 @@ class SimulatorDevice(IonQDevice):
                 They have no effect on the transpilation process or the final qubit layout on the hardware.
 
         gateset (str): the target gateset, either ``"qis"`` or ``"native"``. Defaults to ``qis``.
-        shots (int, list[int], None): Number of circuit evaluations/random samples used to estimate
-            expectation values of observables. If ``None``, the device calculates probability, expectation values,
-            and variances analytically. If an integer, it specifies the number of samples to estimate these quantities.
-            If a list of integers is passed, the circuit evaluations are batched over the list of shots.
-            Defaults to None.
         api_key (str): The IonQ API key. If not provided, the environment
             variable ``IONQ_API_KEY`` is used.
         noise_model (str): the noise model to use for simulation. Valid values are ``"ideal"``,
@@ -899,15 +755,13 @@ class SimulatorDevice(IonQDevice):
             Defaults to None, which uses the ``APIClient`` default.
     """
 
-    name = "IonQ Simulator PennyLane plugin"
-    short_name = "ionq.simulator"
+    name = "ionq.simulator"
 
     def __init__(
         self,
         wires,
         *,
         gateset="qis",
-        shots=None,
         job_name=None,
         compilation=None,
         api_key=None,
@@ -924,7 +778,6 @@ class SimulatorDevice(IonQDevice):
             wires=wires,
             target="simulator",
             gateset=gateset,
-            shots=shots,
             job_name=job_name,
             api_key=api_key,
             compilation=compilation,
@@ -937,20 +790,6 @@ class SimulatorDevice(IonQDevice):
             max_retries=max_retries,
             retry_delay=retry_delay,
         )
-
-    def generate_samples(self):
-        """Generates samples from the simulator.
-
-        If ``memory=True``, the shotwise results retrieved from the API are used
-        as the samples. Otherwise, samples are generated by random sampling with
-        the probabilities returned by the simulator.
-        """
-        if self.memory:
-            return self._current_circuit_results(self.memory_results)
-
-        number_of_states = 2**self.num_wires
-        samples = self.sample_basis_states(number_of_states, self.prob)
-        return QubitDevice.states_to_binary(samples, self.num_wires)
 
 
 class QPUDevice(IonQDevice):
@@ -969,9 +808,6 @@ class QPUDevice(IonQDevice):
         gateset (str): the target gateset, either ``"qis"`` or ``"native"``. Defaults to ``qis``.
         backend (str): Optional specifier for an IonQ backend. Can be ``"aria-1"``, ``"aria-2"``, etc.
             Default to ``aria-1``.
-        shots (int, list[int], None): Number of circuit evaluations/random samples used to estimate
-            expectation values of observables. Defaults to None. If a list of integers is passed, the
-            circuit evaluations are batched over the list of shots.
         api_key (str): The IonQ API key. If not provided, the environment
             variable ``IONQ_API_KEY`` is used.
         error_mitigation (dict | None): settings for error mitigation when creating a job. Defaults to None.
@@ -996,8 +832,7 @@ class QPUDevice(IonQDevice):
             Defaults to None, which uses the ``APIClient`` default.
     """
 
-    name = "IonQ QPU PennyLane plugin"
-    short_name = "ionq.qpu"
+    name = "ionq.qpu"
 
     # pylint: disable=too-many-arguments
     def __init__(
@@ -1005,7 +840,6 @@ class QPUDevice(IonQDevice):
         wires,
         *,
         gateset="qis",
-        shots=None,
         job_name=None,
         backend="aria-1",
         compilation=None,
@@ -1027,7 +861,6 @@ class QPUDevice(IonQDevice):
             wires=wires,
             target=target,
             gateset=gateset,
-            shots=shots,
             job_name=job_name,
             api_key=api_key,
             compilation=compilation,
@@ -1041,24 +874,19 @@ class QPUDevice(IonQDevice):
             retry_delay=retry_delay,
         )
 
-    def generate_samples(self):
-        """Generates samples from the qpu.
+    def _generate_samples(self, probabilities, shots):
+        """Allocate QPU samples from probabilities and shuffle their order.
 
-        If ``memory=True``, the shotwise results retrieved from the API are used
-        as the samples, in the order the shots were measured. Otherwise, samples
-        are generated from the returned probabilities, and their order is not
-        indicative of the order in which the experiments were done, but is instead
-        controlled by a random shuffle (and hence set by numpy random seed).
+        These samples approximate histogram counts; their order does not represent
+        the hardware's measurement order. Shotwise results bypass this helper.
         """
-        if self.memory:
-            return self._current_circuit_results(self.memory_results)
-
         number_of_states = 2**self.num_wires
-        counts = np.rint(
-            self.prob * self.shots,
-            out=np.zeros(number_of_states, dtype=int),
-            casting="unsafe",
-        )
+        expected_counts = probabilities * shots
+        counts = np.floor(expected_counts).astype(int)
+        # Allocate rounding remainders so every shot partition has enough samples.
+        remainder = shots - counts.sum()
+        if remainder:
+            counts[np.argsort(expected_counts - counts)[-remainder:]] += 1
         samples = np.repeat(np.arange(number_of_states), counts)
         np.random.shuffle(samples)
-        return QubitDevice.states_to_binary(samples, self.num_wires)
+        return self._states_to_binary(samples)

@@ -16,8 +16,8 @@ Custom operations
 """
 
 import numpy as np
-from pennylane.operation import Operation
-from pennylane.ops import IsingXX, IsingYY, IsingZZ
+from pennylane2.core import Operation
+from pennylane2.ops import IsingXX, IsingYY, IsingZZ
 
 
 # Custom operations for the native gateset below.

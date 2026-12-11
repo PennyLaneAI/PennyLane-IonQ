@@ -46,6 +46,21 @@
 
 ### Breaking changes 💔
 
+* The plugin now targets PennyLane2 and inherits from `pennylane2.devices.Device`.
+  Import PennyLane as `pennylane2`; device registration uses `pennylane2.plugins`.
+  Use `execute` for both single circuits and batches, with `single_tape_support`
+  handling single scripts. Tracking uses
+  `simulator_tracking`, with `batches` counting calls to `execute`.
+  Execution uses circuit shots and supports preprocessing, broadcasting, shot vectors,
+  and separate jobs for circuits with different shot counts or mid-circuit measurements.
+  Device constructors no longer accept `shots`; configure shots on QNodes or scripts.
+  Default preprocessing is generated from `ionq.toml`, with capabilities selected
+  for each device instance’s gate set. Legacy `apply`, `batch_apply`, and `reset`
+  methods are replaced by serialization helpers that build job payloads from scripts.
+  Execution results remain local; legacy result properties and circuit-index methods
+  have been removed. Validation and measurement diagonalization are handled by
+  preprocessing; direct calls to `execute` require preprocessed scripts.
+
 * Support for Python 3.11 has been removed.
   [(#189)](https://github.com/PennyLaneAI/PennyLane-IonQ/pull/189)
 
