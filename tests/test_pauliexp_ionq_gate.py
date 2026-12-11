@@ -102,6 +102,33 @@ class TestIonQPauliexp:
         ):
             dev.execute([tape])
 
+    @pytest.mark.parametrize("time", [-0.5, 0.5])
+    @pytest.mark.parametrize("identity_only", [False, True])
+    def test_evolution_payload(self, submitted_jobs, time, identity_only):
+        """Evolution preserves time conventions and omits identity terms from submitted gates."""
+        dev = qml.device("ionq.simulator", wires=1, dry_run=True)
+        generator = 3 * qml.Identity(0)
+        if not identity_only:
+            generator = 2 * qml.X(0) + generator
+        tape = qml.tape.QuantumScript([qml.evolve(generator, time)], [qml.probs(wires=0)], shots=4)
+        with pytest.warns(UserWarning, match="'num_steps'.*ignored"):
+            dev.execute(tape)
+
+        expected = (
+            []
+            if identity_only
+            else [
+                {
+                    "gate": "pauliexp",
+                    "targets": [0],
+                    "terms": ["X"],
+                    "time": 0.5,
+                    "coefficients": [2.0 if time > 0 else -2.0],
+                }
+            ]
+        )
+        assert submitted_jobs[0]["input"]["circuit"] == expected
+
     def test_evolution_gate_print_warning(self, requires_api):
         """A warning is shown to user when using an Evolution gate."""
 
@@ -129,7 +156,7 @@ class TestIonQPauliexp:
         H = qml.X(0)
         tape = qml.tape.QuantumScript([qml.evolve(H, time)], [qml.probs(wires=[0])], shots=1024)
 
-        result_ionq = dev.batch_execute([tape])
+        result_ionq = dev.execute([tape])
 
         simulator = qml.device("default.qubit", wires=1)
         result_simulator = qml.execute([tape.copy(shots=None)], simulator)
@@ -149,7 +176,7 @@ class TestIonQPauliexp:
         tape1 = qml.tape.QuantumScript([qml.evolve(H1, time)], [qml.probs(wires=[0])], shots=1024)
         tape2 = qml.tape.QuantumScript([qml.evolve(H2, time)], [qml.probs(wires=[0])], shots=1024)
 
-        result_ionq = dev.batch_execute([tape1, tape2])
+        result_ionq = dev.execute([tape1, tape2])
 
         simulator = qml.device("default.qubit", wires=1)
         result_simulator = qml.execute([tape1.copy(shots=None), tape2.copy(shots=None)], simulator)

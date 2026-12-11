@@ -15,6 +15,8 @@
 
 from unittest.mock import Mock, patch
 
+import pennylane2 as qp
+
 from pennylane_ionq.device import IonQDevice
 
 FAKE_API_KEY = "ABC123"
@@ -58,7 +60,8 @@ class TestDeviceConfigPropagation:
         dev = IonQDevice(
             wires=2, api_key=FAKE_API_KEY, timeout=1800, max_retries=5, retry_delay=2.0
         )
-        dev._submit_job()
+        tape = qp.tape.QuantumScript([qp.X(0)], [qp.probs(wires=0)], shots=1)
+        dev.execute(tape)
 
         call_kwargs = mock_job_class.call_args[1]
         assert call_kwargs["timeout"] == 1800
@@ -76,7 +79,8 @@ class TestDeviceConfigPropagation:
         mock_job_class.return_value = mock_job
 
         dev = IonQDevice(wires=2, api_key=FAKE_API_KEY)
-        dev._submit_job()
+        tape = qp.tape.QuantumScript([qp.X(0)], [qp.probs(wires=0)], shots=1)
+        dev.execute(tape)
 
         call_kwargs = mock_job_class.call_args[1]
         assert call_kwargs["timeout"] is None

@@ -13,7 +13,11 @@ Shot vectors return one result per shot partition.
 
 Supported operations and measurements are declared in ``pennylane_ionq/ionq.toml``.
 PennyLane builds the default preprocessing pipeline from these capabilities, using
-the operations for the selected ``qis`` or ``native`` gate set.
+the operations for the selected ``qis`` or ``native`` gate set. This pipeline
+validates circuits and diagonalizes measurements before execution. QNodes and
+``qp.execute`` apply it automatically. When calling ``device.execute`` directly,
+first apply the pipeline returned by ``device.preprocess_transforms()`` and use
+its postprocessing function to reconstruct the results.
 
 Currently, access is available to two remote devices: one to access an ideal
 trapped-ion simulator and another to access to IonQ's trapped-ion QPUs.

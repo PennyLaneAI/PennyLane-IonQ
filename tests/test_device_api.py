@@ -46,10 +46,10 @@ def ionq_backend(monkeypatch):
         "vi": qp.adjoint(qp.SX),
     }
 
-    def submit(device):
-        jobs.append(deepcopy(device.job))
-        circuits = device.input.get("circuits", [device.input])
-        device.histograms = []
+    def submit(device, payload):
+        jobs.append(deepcopy(payload))
+        circuits = payload["input"].get("circuits", [payload["input"]])
+        histograms = []
         reference = qp.devices.DefaultQubit(wires=device.num_wires)
         for circuit in circuits:
             operations = []
@@ -64,13 +64,14 @@ def ionq_backend(monkeypatch):
                 operations.append(operation)
             tape = QuantumScript(operations, [qp.probs(wires=range(device.num_wires))])
             probabilities = reference.execute(tape)
-            device.histograms.append(
+            histograms.append(
                 {
                     str(int(format(index, f"0{device.num_wires}b")[::-1], 2)): float(prob)
                     for index, prob in enumerate(probabilities)
                     if prob > 1e-14
                 }
             )
+        return histograms
 
     monkeypatch.setattr(IonQDevice, "_submit_job", submit)
     return jobs
@@ -128,6 +129,33 @@ def test_noncommuting_observables_and_hamiltonians(ionq_backend):
     assert ionq_backend[0]["type"] == "ionq.multi-circuit.v1"
 
 
+@pytest.mark.parametrize("observable", [qp.X(0), qp.Y(0), qp.Hadamard(0), qp.X(0) @ qp.Y(1)])
+def test_preprocessed_measurements_execute_in_computational_basis(ionq_backend, observable):
+    """Prepared operations include all rotations and execute with diagonal measurements."""
+    device = QPUDevice(2)
+    tape = QuantumScript([qp.RY(0.4, 0), qp.RX(0.7, 1)], [qp.expval(observable)], shots=10000)
+    program = device.preprocess_transforms()
+    prepared, postprocess = program((tape,))
+    expected = qp.devices.DefaultQubit().execute(tape.copy(shots=None))
+
+    assert prepared[0].diagonalizing_gates == []
+    np.testing.assert_allclose(postprocess(device.execute(prepared))[0], expected, atol=0.001)
+    assert len(ionq_backend[0]["input"]["circuit"]) == len(prepared[0].operations)
+    # Preparing a circuit preserves the caller's operations and observable.
+    assert len(tape.operations) == 2
+    assert tape.measurements[0].obs is observable
+
+
+def test_invalid_batch_fails_before_any_submission(ionq_backend):
+    """Validation of the full batch happens before an otherwise valid circuit can execute."""
+    device = SimulatorDevice(1)
+    valid = QuantumScript([qp.X(0)], [qp.probs(wires=0)], shots=5)
+    analytic = valid.copy(shots=None)
+    with pytest.raises(ValueError, match="does not support analytic"):
+        qp.execute((valid, analytic), device)
+    assert ionq_backend == []
+
+
 def test_parameter_shift_gradient(ionq_backend):
     """QNode differentiation uses transforms when device derivatives are unavailable."""
     device = QPUDevice(1)
@@ -165,11 +193,47 @@ def test_mixed_shots_preserve_result_order_and_tracker(ionq_backend):
     assert [job["shots"] for job in ionq_backend] == [2, 5]
     assert tracker.totals["executions"] == 3
     assert tracker.totals["shots"] == 9
-    assert tracker.totals["batches"] == 2
-    assert tracker.history["batch_len"] == [2, 1]
+    assert tracker.totals["batches"] == 1
+    assert tracker.totals["simulations"] == 3
+    assert tracker.history["executions"] == [1, 1, 1]
+    assert tracker.history["shots"] == [2, 5, 2]
+    for recorded, result in zip(tracker.history["results"], results):
+        np.testing.assert_array_equal(recorded, result)
     assert device.shots.total_shots is None
-    assert device._current_circuit_index is None
-    assert device._samples is None
+
+
+@pytest.mark.parametrize("device_class", [SimulatorDevice, QPUDevice])
+@pytest.mark.parametrize("memory", [False, True])
+def test_execution_results_remain_local(monkeypatch, device_class, memory):
+    """Batches and later executions do not retain or overwrite circuit results."""
+    kwargs = {"noise_model": "aria-1"} if device_class is SimulatorDevice and memory else {}
+    device = device_class(wires=["a", "b"], memory=memory, **kwargs)
+    first_result = np.tile([1, 0], (2, 1)) if memory else {"1": 1.0}
+    second_result = np.tile([0, 1], (2, 1)) if memory else {"2": 1.0}
+    later_result = np.tile([1, 1], (3, 1)) if memory else {"3": 1.0}
+    submissions = iter([[first_result, second_result], RuntimeError("Job failed"), [later_result]])
+
+    def submit(device, payload):
+        result = next(submissions)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(IonQDevice, "_submit_job", submit)
+    original_state = vars(device).copy()
+    tapes = [
+        QuantumScript([qp.X("a")], [qp.sample(wires=["b", "a"])], shots=2),
+        QuantumScript([qp.X("b")], [qp.sample(wires=["b", "a"])], shots=2),
+    ]
+    results = device.execute(tapes)
+    with pytest.raises(RuntimeError, match="Job failed"):
+        device.execute(tapes[0])
+    later = device.execute(tapes[0].copy(shots=3))
+
+    np.testing.assert_array_equal(results[0], np.tile([0, 1], (2, 1)))
+    np.testing.assert_array_equal(results[1], np.tile([1, 0], (2, 1)))
+    np.testing.assert_array_equal(later, np.ones((3, 2), dtype=int))
+    assert vars(device) == original_state
 
 
 @pytest.mark.parametrize("multiple_measurements", [False, True])
@@ -180,7 +244,12 @@ def test_shot_vector_shapes(ionq_backend, multiple_measurements):
         measurements.append(qp.counts(wires=[0, 1], all_outcomes=True))
     tape = QuantumScript([qp.X(0)], measurements, shots=[1, (3, 2)])
     device = QPUDevice(2)
-    result = device.execute(tape)
+    with qp.Tracker(device) as tracker:
+        result = device.execute(tape)
+    assert tracker.totals["batches"] == 1
+    assert tracker.totals["executions"] == 1
+    assert tracker.totals["simulations"] == 1
+    assert tracker.totals["shots"] == 7
     assert len(result) == 3
     for partition, shots in zip(result, [1, 3, 3]):
         samples = partition[0] if multiple_measurements else partition
@@ -193,16 +262,17 @@ def test_shot_vector_shapes(ionq_backend, multiple_measurements):
 def test_probabilities_and_wire_order(ionq_backend):
     """Histogram marginals respect requested wire order, including wire zero."""
     device = SimulatorDevice(3)
-    tape = QuantumScript([qp.X(0)], [qp.probs(wires=[2, 0])], shots=2)
-    np.testing.assert_array_equal(device.execute(tape), [0, 1, 0, 0])
-    np.testing.assert_array_equal(device.probability(wires=0), [0, 1])
+    tape = QuantumScript([qp.X(0)], [qp.probs(wires=[2, 0]), qp.probs(wires=0)], shots=2)
+    joint, marginal = device.execute(tape)
+    np.testing.assert_array_equal(joint, [0, 1, 0, 0])
+    np.testing.assert_array_equal(marginal, [0, 1])
 
 
 def test_memory_shot_vector(monkeypatch):
     """Shotwise results are partitioned in API order for every measurement."""
 
-    def submit(device):
-        device.memory_results = [np.array([[1, 0], [0, 1], [1, 1], [0, 0]])]
+    def submit(device, payload):
+        return [np.array([[1, 0], [0, 1], [1, 1], [0, 0]])]
 
     monkeypatch.setattr(IonQDevice, "_submit_job", submit)
     device = SimulatorDevice(2, noise_model="aria-1", memory=True)
@@ -212,20 +282,22 @@ def test_memory_shot_vector(monkeypatch):
     np.testing.assert_allclose(second, [1 / 3, 0, 1 / 3, 1 / 3])
 
 
-def test_native_gates_survive_preprocessing(monkeypatch):
+def test_native_gates_survive_preprocessing(submitted_jobs):
     """Native operations are sent unchanged through the modern execution workflow."""
-    monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
     device = SimulatorDevice(2, gateset="native", dry_run=True)
     tape = QuantumScript(
         [GPI(0.1, 0), GPI2(0.2, 1), MS(0.3, 0.4, wires=[0, 1])], [qp.probs(wires=[0, 1])], shots=3
     )
     assert qp.execute((tape,), device) == ([],)
-    assert [gate["gate"] for gate in device.input["circuit"]] == ["gpi", "gpi2", "ms"]
+    assert [gate["gate"] for gate in submitted_jobs[-1]["input"]["circuit"]] == [
+        "gpi",
+        "gpi2",
+        "ms",
+    ]
 
 
-def test_mid_circuit_qnode_uses_qasm3(monkeypatch):
+def test_mid_circuit_qnode_uses_qasm3(submitted_jobs):
     """A terminal measurement after a reset follows the QASM 3 execution path."""
-    monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
     device = SimulatorDevice(1, dry_run=True)
 
     @qp.set_shots(5)
@@ -236,16 +308,18 @@ def test_mid_circuit_qnode_uses_qasm3(monkeypatch):
         return qp.expval(qp.X(0))
 
     assert circuit() == []
-    assert device.job["type"] == "ionq.qasm3.v1"
-    assert device.job["shots"] == 5
-    assert device.input["data"].count("reset q[0]") == 1
-    assert device.input["data"].rfind("ry(") > device.input["data"].rfind("reset q[0]")
+    assert submitted_jobs[-1]["type"] == "ionq.qasm3.v1"
+    assert submitted_jobs[-1]["shots"] == 5
+    assert submitted_jobs[-1]["input"]["data"].count("reset q[0]") == 1
+    assert submitted_jobs[-1]["input"]["data"].rfind("ry(") > submitted_jobs[-1]["input"][
+        "data"
+    ].rfind("reset q[0]")
 
 
 def test_invalid_circuits_fail_before_submission(monkeypatch):
     """Unsupported shots, measurements, observables, and wires fail in preprocessing."""
 
-    def unexpected_submit(self):
+    def unexpected_submit(self, payload):
         pytest.fail("An invalid circuit was submitted")
 
     monkeypatch.setattr(IonQDevice, "_submit_job", unexpected_submit)
@@ -269,11 +343,16 @@ def test_invalid_circuits_fail_before_submission(monkeypatch):
             qp.execute((tape,), device)
 
 
-def test_qpu_sample_count_matches_shots():
+def test_qpu_sample_count_matches_shots(monkeypatch):
     """Rounding histogram probabilities cannot change the requested sample count."""
+    monkeypatch.setattr(
+        IonQDevice,
+        "_submit_job",
+        lambda self, payload: [{"0": 0.26, "1": 0.26, "2": 0.26, "3": 0.22}],
+    )
     device = QPUDevice(2)
-    device.histograms = [{"0": 0.26, "1": 0.26, "2": 0.26, "3": 0.22}]
-    assert device.generate_samples(2).shape == (2, 2)
+    tape = QuantumScript([qp.X(0)], [qp.sample(wires=[0, 1])], shots=2)
+    assert device.execute(tape).shape == (2, 2)
 
 
 @pytest.mark.parametrize("device_class", [IonQDevice, SimulatorDevice, QPUDevice])
@@ -321,13 +400,15 @@ def test_deferred_conditionals(ionq_backend):
     assert ionq_backend[0]["type"] == "ionq.circuit.v1"
 
 
-def test_execute_config_postselection_warning(ionq_backend):
-    """Execute consumes ExecutionConfig without ignoring unsupported postselection modes silently."""
+def test_preprocess_config_postselection_warning(ionq_backend):
+    """Preprocessing warns about unsupported options before the prepared circuit executes."""
     device = SimulatorDevice(1)
     config = ExecutionConfig(mcm_config=MCMConfig(postselect_mode="hw-like"))
     tape = QuantumScript([qp.X(0)], [qp.expval(qp.Z(0))], shots=3)
     with pytest.warns(UserWarning, match="'postselect_mode' is ignored"):
-        assert device.execute(tape, config) == -1
+        program = device.preprocess_transforms(config)
+    prepared, postprocess = program((tape,))
+    assert postprocess(device.execute(prepared, config)) == (-1,)
 
 
 @pytest.mark.parametrize("mcm_method", [None, "deferred", "device"])

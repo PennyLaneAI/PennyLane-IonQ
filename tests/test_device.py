@@ -27,11 +27,11 @@ from pennylane_ionq.device import (
     QPUDevice,
     IonQDevice,
     SimulatorDevice,
-    CircuitIndexNotSetException,
     circuit_requires_qasm3,
 )
 from pennylane_ionq.ops import GPI, GPI2, MS, XX, YY, ZZ
 from pennylane2.core import SampleMeasurement
+from pennylane2.devices import ExecutionConfig, MCMConfig
 from unittest import mock
 
 FAKE_API_KEY = "ABC123"
@@ -62,15 +62,17 @@ class TestDevice:
             (4, {"7": 0.413, "3": 0.111, "2": 0.476}),
         ],
     )
-    def test_generate_samples_qpu_device(self, wires, histogram):
-        """Test that the generate_samples method for QPUDevices shuffles the samples between calls."""
+    def test_qpu_samples_are_shuffled(self, monkeypatch, wires, histogram):
+        """QPU execution preserves histogram counts while shuffling samples between calls."""
 
         dev = QPUDevice(wires, api_key=FAKE_API_KEY)
-        dev.histograms = [histogram]
+        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self, payload: [histogram])
+        original_histogram = histogram.copy()
+        tape = qp.tape.QuantumScript([qp.X(0)], [qp.sample(wires=range(wires))], shots=1024)
 
-        sample1 = dev.generate_samples(1024)
-        assert dev.histograms[0] == histogram  # make sure histogram is still the same
-        sample2 = dev.generate_samples(1024)
+        sample1 = dev.execute(tape)
+        sample2 = dev.execute(tape)
+        assert histogram == original_histogram
         assert not np.all(sample1 == sample2)  # some rows are different
 
         unique_outcomes1 = np.unique(sample1, axis=0)
@@ -112,17 +114,13 @@ class TestDeviceIntegration:
         with pytest.raises(ValueError, match="does not support analytic"):
             circuit()
 
-    def test_emptycircuit_warning(self, mocker):
+    def test_emptycircuit_warning(self, submitted_jobs):
         """Test warning raised on submission of an empty circuit."""
-
-        def mock_submit_job(*args):
-            pass
-
-        mocker.patch("pennylane_ionq.device.IonQDevice._submit_job", mock_submit_job)
-        dev = IonQDevice(wires=(0,))
-
+        dev = IonQDevice(wires=(0,), dry_run=True)
+        tape = qp.tape.QuantumScript([], [qp.probs(wires=0)], shots=1024)
         with pytest.warns(UserWarning, match=r"Circuit is empty."):
-            dev.apply([], shots=1024)
+            dev.execute(tape)
+        assert submitted_jobs[0]["input"]["circuit"] == []
 
     def test_failedcircuit(self, monkeypatch):
         monkeypatch.setattr(
@@ -135,7 +133,7 @@ class TestDeviceIntegration:
 
         dev = IonQDevice(wires=(0,), api_key="test")
         with pytest.raises(JobExecutionError):
-            dev._submit_job()
+            dev.execute(qp.tape.QuantumScript([qp.X(0)], [qp.probs(wires=0)], shots=1))
 
     @pytest.mark.parametrize("shots", [100, 500, 8192])
     def test_shots(self, shots, monkeypatch, mocker, tol):
@@ -508,14 +506,6 @@ class TestDeviceIntegration:
         res = circuit()
         assert np.allclose(res, np.array([0.0, 1.0, 0.0, 0.0]), **tol)
 
-    @pytest.mark.parametrize("d", device_names)
-    def test_probability_no_results_raises(self, d):
-        """Test that computing probabilities raises a clear error if neither a
-        histogram nor samples are available."""
-        dev = qp.device(d, wires=1)
-        with pytest.raises(ValueError, match="No results are available"):
-            dev.probability()
-
     @pytest.mark.parametrize(
         "backend",
         [
@@ -536,8 +526,11 @@ class TestDeviceIntegration:
         )
         assert dev.backend == backend
 
-    def test_recording_when_pennylane_tracker_active(self, requires_api):
-        """Test recording device execution history via pennnylane tracker class."""
+    def test_recording_when_pennylane_tracker_active(self, monkeypatch):
+        """Test recording device execution history via PennyLane's tracker."""
+        monkeypatch.setattr(
+            IonQDevice, "_submit_job", lambda self, payload: [{"0": 1.0}] * 2
+        )
         dev = SimulatorDevice(wires=(0,), gateset="native")
         dev.tracker = qp.Tracker()
         dev.tracker.active = True
@@ -546,17 +539,20 @@ class TestDeviceIntegration:
             GPI(0, wires=[0])
             qp.probs(wires=[0])
         tape1 = qp.tape.QuantumScript.from_queue(_tape1_queue, shots=1024)
-        dev.batch_execute([tape1, tape1])
+        dev.execute([tape1, tape1])
         assert dev.tracker.history["executions"] == [1, 1]
         assert dev.tracker.history["shots"] == [1024, 1024]
         assert dev.tracker.history["batches"] == [1]
-        assert dev.tracker.history["batch_len"] == [2]
+        assert dev.tracker.history["simulations"] == [1, 1]
         assert len(dev.tracker.history["resources"]) == 2
         assert dev.tracker.history["resources"][0] == qp.resource.resources_from_tape(tape1)
         assert dev.tracker.history["resources"][1] == qp.resource.resources_from_tape(tape1)
 
-    def test_not_recording_when_pennylane_tracker_not_active(self, requires_api):
+    def test_not_recording_when_pennylane_tracker_not_active(self, monkeypatch):
         """Test recording device not executed when tracker is inactive."""
+        monkeypatch.setattr(
+            IonQDevice, "_submit_job", lambda self, payload: [{"0": 1.0}]
+        )
         dev = SimulatorDevice(wires=(0,), gateset="native")
         dev.tracker = qp.Tracker()
         dev.tracker.active = False
@@ -565,7 +561,7 @@ class TestDeviceIntegration:
             GPI(0, wires=[0])
             qp.probs(wires=[0])
         tape1 = qp.tape.QuantumScript.from_queue(_tape1_queue, shots=1024)
-        dev.batch_execute([tape1])
+        dev.execute([tape1])
         assert dev.tracker.history == {}
 
     def test_warning_on_empty_circuit(self, requires_api):
@@ -578,23 +574,28 @@ class TestDeviceIntegration:
             UserWarning,
             match="Circuit is empty. Empty circuits return failures. Submitting anyway.",
         ):
-            dev.batch_execute([tape1])
+            dev.execute([tape1])
 
     @pytest.mark.parametrize("postselect_mode", ["hw-like", "fill-shots"])
-    def test_batch_execute_postselect_mode_warns(self, monkeypatch, postselect_mode):
+    def test_preprocess_postselect_mode_warns(self, monkeypatch, postselect_mode):
         """An explicitly set postselect_mode raises a UserWarning and is ignored."""
-        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
+        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self, payload: None)
         dev = SimulatorDevice(wires=(0,), gateset="native", dry_run=True)
         with qp.queuing.AnnotatedQueue() as _tape1_queue:
             GPI(0, wires=[0])
             qp.probs(wires=[0])
         tape1 = qp.tape.QuantumScript.from_queue(_tape1_queue, shots=1024)
+        config = ExecutionConfig(mcm_config=MCMConfig(postselect_mode=postselect_mode))
         with pytest.warns(UserWarning, match="'postselect_mode' is ignored"):
-            dev.batch_execute([tape1], postselect_mode=postselect_mode)
+            program = dev.preprocess_transforms(config)
+        prepared, _ = program([tape1])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            dev.execute(prepared, execution_config=config)
 
-    def test_batch_execute_postselect_mode_default_no_warning(self, monkeypatch):
+    def test_preprocess_postselect_mode_default_no_warning(self, monkeypatch):
         """The default postselect_mode=None does not warn."""
-        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
+        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self, payload: None)
         dev = SimulatorDevice(wires=(0,), gateset="native", dry_run=True)
         with qp.queuing.AnnotatedQueue() as _tape1_queue:
             GPI(0, wires=[0])
@@ -602,46 +603,31 @@ class TestDeviceIntegration:
         tape1 = qp.tape.QuantumScript.from_queue(_tape1_queue, shots=1024)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            dev.batch_execute([tape1])
+            program = dev.preprocess_transforms()
+            prepared, _ = program([tape1])
+            dev.execute(prepared)
 
     @mock.patch("logging.Logger.isEnabledFor", return_value=True)
     @mock.patch("logging.Logger.debug")
-    def test_batch_execute_logging_when_enabled(
+    def test_execute_logging_when_enabled(
         self,
         mock_logging_debug_method,
         mock_logging_is_enabled_for_method,
         requires_api,
     ):
-        """Test logging invoked in batch_execute method."""
+        """Test logging invoked in execute method."""
         dev = SimulatorDevice(wires=(0,), gateset="native")
         with qp.queuing.AnnotatedQueue() as _tape1_queue:
             GPI(0, wires=[0])
             qp.probs(wires=[0])
         tape1 = qp.tape.QuantumScript.from_queue(_tape1_queue, shots=1024)
-        dev.batch_execute([tape1])
+        dev.execute([tape1])
         assert mock_logging_is_enabled_for_method.called
         assert mock_logging_is_enabled_for_method.call_args[0][0] == logging.DEBUG
         mock_logging_debug_method.assert_called()
 
-    def test_batch_execute_probabilities_raises(self, requires_api):
-        """Test invoking probability() method raises exception if circuit index not
-        previously set when multiple circuits are submitted in one job.
-        """
-        dev = SimulatorDevice(wires=(0,), gateset="native")
-        with qp.queuing.AnnotatedQueue() as _tape1_queue:
-            GPI(0.5, wires=[0])
-            qp.probs(wires=[0])
-        tape1 = qp.tape.QuantumScript.from_queue(_tape1_queue, shots=1024)
-        dev.batch_execute([tape1, tape1])
-        with pytest.raises(
-            CircuitIndexNotSetException,
-            match="Because multiple circuits have been submitted in this job, the index of the circuit \
-you want to access must be first set via the set_current_circuit_index device method.",
-        ):
-            dev.probability()
-
-    def test_batch_execute_probabilities(self, requires_api):
-        """Test batch_execute method when computing circuit probabilities."""
+    def test_execute_probabilities(self, requires_api):
+        """Test execute method when computing circuit probabilities."""
         dev = SimulatorDevice(wires=(0, 1, 2), gateset="native")
         with qp.queuing.AnnotatedQueue() as _tape1_queue:
             GPI(0.5, wires=[0])
@@ -655,32 +641,22 @@ you want to access must be first set via the set_current_circuit_index device me
             MS(0, 0.5, wires=[1, 2])
             qp.probs(wires=[0, 1, 2])
         tape2 = qp.tape.QuantumScript.from_queue(_tape2_queue, shots=1024)
-        results = dev.batch_execute([tape1, tape2])
+        results = dev.execute([tape1, tape2])
         assert np.array_equal(results[0], [0.0, 0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 0.25])
         assert np.array_equal(results[1], [0.0, 0.25, 0.25, 0.0, 0.0, 0.25, 0.25, 0.0])
-        dev.set_current_circuit_index(0)
-        assert np.array_equal(
-            dev.probability(),
-            [0.0, 0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 0.25],
-        )
-        dev.set_current_circuit_index(1)
-        assert np.array_equal(
-            dev.probability(),
-            [0.0, 0.25, 0.25, 0.0, 0.0, 0.25, 0.25, 0.0],
-        )
 
-    def test_batch_execute_probabilities_with_shot_vector(self, requires_api):
-        """Test batch_execute method with shot vector."""
+    def test_execute_probabilities_with_shot_vector(self, requires_api):
+        """Test execute method with shot vector."""
         dev = SimulatorDevice(wires=(0, 1, 2), gateset="native")
         with qp.queuing.AnnotatedQueue() as _tape1_queue:
             GPI(0, wires=[0])
             qp.probs(wires=[0])
         tape1 = qp.tape.QuantumScript.from_queue(_tape1_queue, shots=[(1, 3)])
-        results = dev.batch_execute([tape1])
+        results = dev.execute([tape1])
         assert len(results[0]) == 3
 
-    def test_batch_execute_variance(self, requires_api):
-        """Test batch_execute method when computing variance of an observable."""
+    def test_execute_variance(self, requires_api):
+        """Test execute method when computing variance of an observable."""
         dev = SimulatorDevice(wires=(0,), gateset="native")
         with qp.queuing.AnnotatedQueue() as _tape1_queue:
             GPI(0, wires=[0])
@@ -690,12 +666,12 @@ you want to access must be first set via the set_current_circuit_index device me
             GPI2(0, wires=[0])
             qp.var(qp.PauliZ(0))
         tape2 = qp.tape.QuantumScript.from_queue(_tape2_queue, shots=1024)
-        results = dev.batch_execute([tape1, tape2])
+        results = dev.execute([tape1, tape2])
         assert results[0] == pytest.approx(0, abs=0.01)
         assert results[1] == pytest.approx(1, abs=0.01)
 
-    def test_batch_execute_expectation_value(self, requires_api):
-        """Test batch_execute method when computing expectation value of an observable."""
+    def test_execute_expectation_value(self, requires_api):
+        """Test execute method when computing expectation value of an observable."""
         dev = SimulatorDevice(wires=(0,), gateset="native")
         with qp.queuing.AnnotatedQueue() as _tape1_queue:
             GPI(0, wires=[0])
@@ -705,12 +681,12 @@ you want to access must be first set via the set_current_circuit_index device me
             GPI2(0, wires=[0])
             qp.expval(qp.PauliZ(0))
         tape2 = qp.tape.QuantumScript.from_queue(_tape2_queue, shots=1024)
-        results = dev.batch_execute([tape1, tape2])
+        results = dev.execute([tape1, tape2])
         assert results[0] == pytest.approx(-1, abs=0.1)
         assert results[1] == pytest.approx(0, abs=0.1)
 
-    def test_batch_execute_expectation_value_with_diagonalization_rotations(self, requires_api):
-        """Test batch_execute method when computing expectation value of an
+    def test_execute_expectation_value_with_diagonalization_rotations(self, requires_api):
+        """Test execute method when computing expectation value of an
         observable that requires rotations for diagonalization."""
         dev = SimulatorDevice(wires=(0,), gateset="qis")
         with qp.queuing.AnnotatedQueue() as _tape1_queue:
@@ -720,52 +696,12 @@ you want to access must be first set via the set_current_circuit_index device me
         with qp.queuing.AnnotatedQueue() as _tape2_queue:
             qp.expval(qp.PauliX(0))
         tape2 = qp.tape.QuantumScript.from_queue(_tape2_queue, shots=1024)
-        results = dev.batch_execute([tape1, tape2])
+        results = qp.execute([tape1, tape2], dev)
         assert results[0] == pytest.approx(1, abs=0.1)
         assert results[1] == pytest.approx(0, abs=0.1)
 
-    def test_batch_execute_invoking_prob_property_raises(self, requires_api):
-        """Test invoking prob device property raises exception if circuit index not
-        previously set when multiple circuits are submitted in one job.
-        """
-        dev = SimulatorDevice(wires=(0,), gateset="native")
-        with qp.queuing.AnnotatedQueue() as _tape1_queue:
-            GPI(0, wires=[0])
-            qp.probs(wires=[0])
-        tape1 = qp.tape.QuantumScript.from_queue(_tape1_queue, shots=1024)
-        with qp.queuing.AnnotatedQueue() as _tape2_queue:
-            GPI2(0, wires=[0])
-            qp.probs(wires=[0])
-        tape2 = qp.tape.QuantumScript.from_queue(_tape2_queue, shots=1024)
-        dev.batch_execute([tape1, tape2])
-        with pytest.raises(
-            CircuitIndexNotSetException,
-            match="Because multiple circuits have been submitted in this job, the index of the circuit \
-you want to access must be first set via the set_current_circuit_index device method.",
-        ):
-            dev.prob
-
-    def test_batch_execute_prob_property(self, requires_api):
-        """Test batch_execute method with invoking invoking prob device property."""
-        dev = SimulatorDevice(wires=(0,), gateset="native")
-        with qp.queuing.AnnotatedQueue() as _tape1_queue:
-            GPI(0, wires=[0])
-            qp.sample(qp.PauliZ(0))
-        tape1 = qp.tape.QuantumScript.from_queue(_tape1_queue, shots=1024)
-        with qp.queuing.AnnotatedQueue() as _tape2_queue:
-            GPI2(0, wires=[0])
-            qp.sample(qp.PauliZ(0))
-        tape2 = qp.tape.QuantumScript.from_queue(_tape2_queue, shots=1024)
-        dev.batch_execute([tape1, tape2])
-        dev.set_current_circuit_index(0)
-        prob0 = dev.prob
-        dev.set_current_circuit_index(1)
-        prob1 = dev.prob
-        np.testing.assert_array_almost_equal(prob0, [0.0, 1.0], decimal=1)
-        np.testing.assert_array_almost_equal(prob1, [0.5, 0.5], decimal=1)
-
-    def test_batch_execute_counts(self, requires_api):
-        """Test batch_execute method when computing counts."""
+    def test_execute_counts(self, requires_api):
+        """Test execute method when computing counts."""
         dev = SimulatorDevice(wires=(0,), gateset="native")
         with qp.queuing.AnnotatedQueue() as _tape1_queue:
             GPI(0, wires=[0])
@@ -775,7 +711,7 @@ you want to access must be first set via the set_current_circuit_index device me
             GPI2(0, wires=[0])
             qp.counts(qp.PauliZ(0))
         tape2 = qp.tape.QuantumScript.from_queue(_tape2_queue, shots=1024)
-        results = dev.batch_execute([tape1, tape2])
+        results = dev.execute([tape1, tape2])
         assert results[0][-1] == 1024
         assert results[1][-1] == pytest.approx(512, abs=100)
 
@@ -811,134 +747,88 @@ you want to access must be first set via the set_current_circuit_index device me
             CountState(state="1")
         tape2 = qp.tape.QuantumScript.from_queue(_tape2_queue, shots=1024)
 
-        results = dev.batch_execute([tape1, tape2])
+        results = dev.execute([tape1, tape2])
         assert results[0] == 1024
         assert results[1] == pytest.approx(512, abs=100)
 
 
-class TestJobAttribute:
-    """Tests job creation with mocked submission."""
+class TestJobSerialization:
+    """Tests the payloads sent to IonQ for single circuits and batches."""
 
-    def test_nonparametrized_tape(self, mocker):
-        """Tests job attribute after single paulix tape."""
+    @pytest.mark.parametrize("submission", ["single", "batch-single", "batch-multi"])
+    @pytest.mark.parametrize(
+        "wires, gateset, operations, expected",
+        [
+            ([0], "qis", [qp.X(0)], [{"gate": "x", "target": 0}]),
+            (
+                [0],
+                "qis",
+                [qp.RX(1.2345, 0), qp.RY(qp.numpy.array(2.3456), 0)],
+                [
+                    {"gate": "rx", "target": 0, "rotation": 1.2345},
+                    {"gate": "ry", "target": 0, "rotation": 2.3456},
+                ],
+            ),
+            (
+                ["a", "b", "c"],
+                "qis",
+                [qp.Toffoli(wires=["c", "a", "b"])],
+                [{"gate": "x", "controls": [2, 0], "target": 1}],
+            ),
+            (
+                [0, 1, 2],
+                "native",
+                [
+                    GPI(0.1, 0),
+                    GPI2(0.2, 1),
+                    MS(0.2, 0.3, wires=[1, 2]),
+                    MS(0.4, 0.5, 0.1, wires=[1, 2]),
+                ],
+                [
+                    {"gate": "gpi", "target": 0, "phase": 0.1},
+                    {"gate": "gpi2", "target": 1, "phase": 0.2},
+                    {"gate": "ms", "targets": [1, 2], "phases": [0.2, 0.3], "angle": 0.25},
+                    {"gate": "ms", "targets": [1, 2], "phases": [0.4, 0.5], "angle": 0.1},
+                ],
+            ),
+            (
+                [0],
+                "qis",
+                [qp.Identity(0), qp.GlobalPhase(0.3), qp.Barrier(0), qp.X(0)],
+                [{"gate": "x", "target": 0}],
+            ),
+        ],
+    )
+    def test_gate_payloads(self, submitted_jobs, submission, wires, gateset, operations, expected):
+        """All execution forms preserve gate parameters, wire mapping, and job format."""
+        dev = IonQDevice(wires=wires, target="foo", gateset=gateset, dry_run=True)
+        tape = qp.tape.QuantumScript(operations, [qp.probs(wires=wires)], shots=1024)
+        if submission == "single":
+            circuits = tape
+        elif submission == "batch-single":
+            circuits = [tape]
+        else:
+            reversed_tape = qp.tape.QuantumScript(
+                list(reversed(operations)), [qp.probs(wires=wires)], shots=1024
+            )
+            circuits = [tape, reversed_tape]
+        dev.execute(circuits)
 
-        def mock_submit_job(*args):
-            pass
-
-        mocker.patch("pennylane_ionq.device.IonQDevice._submit_job", mock_submit_job)
-        dev = IonQDevice(wires=(0,), target="foo")
-
-        with qp.queuing.AnnotatedQueue() as _tape_queue:
-            qp.PauliX(0)
-        tape = qp.tape.QuantumScript.from_queue(_tape_queue)
-
-        dev.apply(tape.operations, shots=1024)
-
-        assert dev.job["type"] == "ionq.circuit.v1"
-        assert dev.job["input"]["gateset"] == "qis"
-        assert dev.job["backend"] == "foo"
-        assert dev.job["input"]["qubits"] == 1
-
-        assert dev.job["input"]["circuit"][0] == {
-            "gate": "x",
-            "target": 0,
-        }
-
-    def test_nonparametrized_tape_batch_submit_single_circuit(self, mocker):
-        """Tests job attribute after single paulix tape, on batch submit."""
-
-        def mock_submit_job(*args):
-            pass
-
-        mocker.patch("pennylane_ionq.device.IonQDevice._submit_job", mock_submit_job)
-        dev = IonQDevice(wires=(0,), target="foo")
-
-        with qp.queuing.AnnotatedQueue() as _tape_queue:
-            qp.PauliX(0)
-        tape = qp.tape.QuantumScript.from_queue(_tape_queue)
-
-        dev.reset(circuits_array_length=1)
-        dev.batch_apply(tape.operations, circuit_index=0)
-
-        assert dev.job["type"] == "ionq.circuit.v1"
-        assert dev.job["input"]["gateset"] == "qis"
-        assert dev.job["backend"] == "foo"
-        assert dev.job["input"]["qubits"] == 1
-
-        assert dev.job["input"]["circuit"][0] == {
-            "gate": "x",
-            "target": 0,
-        }
-
-    def test_nonparametrized_tape_batch_submit_multiple_circuits(self, mocker):
-        """Tests job attribute after single paulix tape, on batch submit."""
-
-        def mock_submit_job(*args):
-            pass
-
-        mocker.patch("pennylane_ionq.device.IonQDevice._submit_job", mock_submit_job)
-        dev = IonQDevice(wires=(0,), target="foo")
-
-        with qp.queuing.AnnotatedQueue() as _tape_queue:
-            qp.PauliX(0)
-        tape = qp.tape.QuantumScript.from_queue(_tape_queue)
-
-        dev.reset(circuits_array_length=2)
-        dev.batch_apply(tape.operations, circuit_index=0)
-        dev.batch_apply(tape.operations, circuit_index=1)
-
-        assert dev.job["type"] == "ionq.multi-circuit.v1"
-        assert dev.job["input"]["gateset"] == "qis"
-        assert dev.job["backend"] == "foo"
-        assert dev.job["input"]["qubits"] == 1
-        assert len(dev.job["input"]["circuits"]) == 2
-
-        assert dev.job["input"]["circuits"][0]["circuit"][0] == {
-            "gate": "x",
-            "target": 0,
-        }
-        assert dev.job["input"]["circuits"][1]["circuit"][0] == {
-            "gate": "x",
-            "target": 0,
-        }
-
-    def test_toffoli_gate(self, mocker):
-        """Tests that a Toffoli gate is submitted as a multi-controlled x gate."""
-
-        def mock_submit_job(*args):
-            pass
-
-        mocker.patch("pennylane_ionq.device.IonQDevice._submit_job", mock_submit_job)
-        dev = IonQDevice(wires=(0, 1, 2), target="foo")
-
-        with qp.queuing.AnnotatedQueue() as _tape_queue:
-            qp.Toffoli(wires=[2, 0, 1])
-        tape = qp.tape.QuantumScript.from_queue(_tape_queue)
-
-        dev.apply(tape.operations, shots=1024)
-
-        assert dev.job["input"]["circuit"] == [{"gate": "x", "controls": [2, 0], "target": 1}]
-
-    def test_toffoli_gate_batch_submit(self, mocker):
-        """Tests that a Toffoli gate is submitted as a multi-controlled x gate on batch submit."""
-
-        def mock_submit_job(*args):
-            pass
-
-        mocker.patch("pennylane_ionq.device.IonQDevice._submit_job", mock_submit_job)
-        dev = IonQDevice(wires=(0, 1, 2), target="foo")
-
-        with qp.queuing.AnnotatedQueue() as _tape_queue:
-            qp.Toffoli(wires=[0, 1, 2])
-        tape = qp.tape.QuantumScript.from_queue(_tape_queue)
-
-        dev.reset(circuits_array_length=2)
-        dev.batch_apply(tape.operations, circuit_index=0)
-        dev.batch_apply(tape.operations, circuit_index=1)
-
-        expected = [{"gate": "x", "controls": [0, 1], "target": 2}]
-        assert dev.job["input"]["circuits"][0]["circuit"] == expected
-        assert dev.job["input"]["circuits"][1]["circuit"] == expected
+        multi = submission == "batch-multi"
+        circuit_input = (
+            {"circuits": [{"circuit": expected}, {"circuit": list(reversed(expected))}]}
+            if multi
+            else {"circuit": expected}
+        )
+        assert submitted_jobs == [
+            {
+                "type": "ionq.multi-circuit.v1" if multi else "ionq.circuit.v1",
+                "input": {"qubits": len(wires), "gateset": gateset, **circuit_input},
+                "backend": "foo",
+                "shots": 1024,
+                "dry_run": True,
+            }
+        ]
 
     def test_toffoli_not_decomposed(self):
         """Tests that Toffoli is a supported operation and survives circuit expansion
@@ -954,248 +844,6 @@ class TestJobAttribute:
         (expanded,), _ = program((tape,))
 
         assert [op.name for op in expanded.operations] == ["Hadamard", "Hadamard", "Toffoli"]
-
-    def test_parameterized_op(self, mocker):
-        """Tests job attribute several parameterized operations."""
-
-        def mock_submit_job(*args):
-            pass
-
-        mocker.patch("pennylane_ionq.device.IonQDevice._submit_job", mock_submit_job)
-        dev = IonQDevice(wires=(0,))
-
-        with qp.queuing.AnnotatedQueue() as _tape_queue:
-            qp.RX(1.2345, wires=0)
-            qp.RY(qp.numpy.array(2.3456), wires=0)
-        tape = qp.tape.QuantumScript.from_queue(_tape_queue)
-
-        dev.apply(tape.operations, shots=1024)
-
-        assert dev.job["type"] == "ionq.circuit.v1"
-        assert dev.job["input"]["gateset"] == "qis"
-        assert dev.job["input"]["qubits"] == 1
-
-        assert len(dev.job["input"]["circuit"]) == 2
-        assert dev.job["input"]["circuit"][0] == {
-            "gate": "rx",
-            "target": 0,
-            "rotation": 1.2345,
-        }
-        assert dev.job["input"]["circuit"][1] == {
-            "gate": "ry",
-            "target": 0,
-            "rotation": 2.3456,
-        }
-
-    def test_parameterized_op_batch_submit_job_single_circuit(self, mocker):
-        """Tests job attribute several parameterized operations."""
-
-        def mock_submit_job(*args):
-            pass
-
-        mocker.patch("pennylane_ionq.device.IonQDevice._submit_job", mock_submit_job)
-        dev = IonQDevice(wires=(0,))
-
-        with qp.queuing.AnnotatedQueue() as _tape_queue:
-            qp.RX(1.2345, wires=0)
-            qp.RY(qp.numpy.array(2.3456), wires=0)
-        tape = qp.tape.QuantumScript.from_queue(_tape_queue)
-
-        dev.reset(circuits_array_length=1)
-        dev.batch_apply(tape.operations, circuit_index=0)
-
-        assert dev.job["type"] == "ionq.circuit.v1"
-        assert dev.job["input"]["gateset"] == "qis"
-        assert dev.job["input"]["qubits"] == 1
-
-        assert dev.job["input"]["circuit"][0] == {
-            "gate": "rx",
-            "target": 0,
-            "rotation": 1.2345,
-        }
-        assert dev.job["input"]["circuit"][1] == {
-            "gate": "ry",
-            "target": 0,
-            "rotation": 2.3456,
-        }
-
-    def test_parameterized_op_batch_submit_job_multi_circuit(self, mocker):
-        """Tests job attribute several parameterized operations."""
-
-        def mock_submit_job(*args):
-            pass
-
-        mocker.patch("pennylane_ionq.device.IonQDevice._submit_job", mock_submit_job)
-        dev = IonQDevice(wires=(0,))
-
-        with qp.queuing.AnnotatedQueue() as _tape_queue:
-            qp.RX(1.2345, wires=0)
-            qp.RY(qp.numpy.array(2.3456), wires=0)
-        tape = qp.tape.QuantumScript.from_queue(_tape_queue)
-
-        dev.reset(circuits_array_length=2)
-        dev.batch_apply(tape.operations, circuit_index=0)
-        dev.batch_apply(tape.operations, circuit_index=1)
-
-        assert dev.job["type"] == "ionq.multi-circuit.v1"
-        assert dev.job["input"]["gateset"] == "qis"
-        assert dev.job["input"]["qubits"] == 1
-        assert len(dev.job["input"]["circuits"][0]["circuit"]) == 2
-
-        assert dev.job["input"]["circuits"][0]["circuit"][0] == {
-            "gate": "rx",
-            "target": 0,
-            "rotation": 1.2345,
-        }
-        assert dev.job["input"]["circuits"][0]["circuit"][1] == {
-            "gate": "ry",
-            "target": 0,
-            "rotation": 2.3456,
-        }
-
-        assert dev.job["input"]["circuits"][1]["circuit"][0] == {
-            "gate": "rx",
-            "target": 0,
-            "rotation": 1.2345,
-        }
-        assert dev.job["input"]["circuits"][1]["circuit"][1] == {
-            "gate": "ry",
-            "target": 0,
-            "rotation": 2.3456,
-        }
-
-    def test_parameterized_native_op(self, mocker):
-        """Tests job attribute several parameterized native operations."""
-
-        def mock_submit_job(*args):
-            pass
-
-        mocker.patch("pennylane_ionq.device.IonQDevice._submit_job", mock_submit_job)
-        dev = IonQDevice(wires=(0, 1, 2), gateset="native")
-
-        with qp.queuing.AnnotatedQueue() as _tape_queue:
-            GPI(0.1, wires=[0])
-            GPI2(0.2, wires=[1])
-            MS(0.2, 0.3, wires=[1, 2])
-            MS(0.4, 0.5, 0.1, wires=[1, 2])
-        tape = qp.tape.QuantumScript.from_queue(_tape_queue)
-
-        dev.apply(tape.operations, shots=1024)
-
-        assert dev.job["type"] == "ionq.circuit.v1"
-        assert dev.job["input"]["gateset"] == "native"
-        assert dev.job["input"]["qubits"] == 3
-
-        assert len(dev.job["input"]["circuit"]) == 4
-        assert dev.job["input"]["circuit"][0] == {
-            "gate": "gpi",
-            "target": 0,
-            "phase": 0.1,
-        }
-        assert dev.job["input"]["circuit"][1] == {
-            "gate": "gpi2",
-            "target": 1,
-            "phase": 0.2,
-        }
-        assert dev.job["input"]["circuit"][2] == {
-            "gate": "ms",
-            "targets": [1, 2],
-            "phases": [0.2, 0.3],
-            "angle": 0.25,
-        }
-        assert dev.job["input"]["circuit"][3] == {
-            "gate": "ms",
-            "targets": [1, 2],
-            "phases": [0.4, 0.5],
-            "angle": 0.1,
-        }
-
-    def test_parameterized_native_op_batch_submit_job_single_circuit(self, mocker):
-        """Tests job attribute for several parameterized native operations with batch_execute."""
-
-        class StopExecute(Exception):
-            pass
-
-        def mock_submit_job(*args):
-            raise StopExecute()
-
-        mocker.patch("pennylane_ionq.device.SimulatorDevice._submit_job", mock_submit_job)
-        dev = SimulatorDevice(wires=(0,), gateset="native")
-
-        with qp.queuing.AnnotatedQueue() as _tape_queue:
-            GPI(0.7, wires=[0])
-            GPI2(0.8, wires=[0])
-            qp.expval(qp.PauliZ(0))
-        tape = qp.tape.QuantumScript.from_queue(_tape_queue, shots=1024)
-
-        try:
-            dev.batch_execute([tape])
-        except StopExecute:
-            pass
-
-        assert dev.job["type"] == "ionq.circuit.v1"
-        assert dev.job["input"]["gateset"] == "native"
-        assert dev.job["backend"] == "simulator"
-        assert dev.job["input"]["qubits"] == 1
-
-        assert dev.job["input"]["circuit"][0] == {
-            "gate": "gpi",
-            "target": 0,
-            "phase": 0.7,
-        }
-        assert dev.job["input"]["circuit"][1] == {
-            "gate": "gpi2",
-            "target": 0,
-            "phase": 0.8,
-        }
-
-    def test_parameterized_native_op_batch_submit_job_multi_circuit(self, mocker):
-        """Tests job attribute for several parameterized native operations with batch_execute."""
-
-        class StopExecute(Exception):
-            pass
-
-        def mock_submit_job(*args):
-            raise StopExecute()
-
-        mocker.patch("pennylane_ionq.device.SimulatorDevice._submit_job", mock_submit_job)
-        dev = SimulatorDevice(wires=(0,), gateset="native")
-
-        with qp.queuing.AnnotatedQueue() as _tape1_queue:
-            GPI(0.7, wires=[0])
-            GPI2(0.8, wires=[0])
-            qp.expval(qp.PauliZ(0))
-        tape1 = qp.tape.QuantumScript.from_queue(_tape1_queue, shots=1024)
-        with qp.queuing.AnnotatedQueue() as _tape2_queue:
-            GPI2(0.9, wires=[0])
-            qp.expval(qp.PauliZ(0))
-        tape2 = qp.tape.QuantumScript.from_queue(_tape2_queue, shots=1024)
-
-        try:
-            dev.batch_execute([tape1, tape2])
-        except StopExecute:
-            pass
-
-        assert dev.job["type"] == "ionq.multi-circuit.v1"
-        assert dev.job["input"]["gateset"] == "native"
-        assert dev.job["backend"] == "simulator"
-        assert dev.job["input"]["qubits"] == 1
-        assert len(dev.job["input"]["circuits"]) == 2
-        assert dev.job["input"]["circuits"][0]["circuit"][0] == {
-            "gate": "gpi",
-            "target": 0,
-            "phase": 0.7,
-        }
-        assert dev.job["input"]["circuits"][0]["circuit"][1] == {
-            "gate": "gpi2",
-            "target": 0,
-            "phase": 0.8,
-        }
-        assert dev.job["input"]["circuits"][1]["circuit"][0] == {
-            "gate": "gpi2",
-            "target": 0,
-            "phase": 0.9,
-        }
 
     @pytest.mark.parametrize(
         "phi0, phi1, theta",
@@ -1284,16 +932,16 @@ class TestJobAttribute:
             (ZZ, "zz"),
         ],
     )
-    def test_ising_gate_circuit_generation(self, gate_class, expected_ionq_gate):
+    def test_ising_gate_circuit_generation(self, submitted_jobs, gate_class, expected_ionq_gate):
         """Test that Ising gates generate correct circuit structure."""
-        dev = SimulatorDevice(wires=2)
-        dev.reset()
-
+        dev = SimulatorDevice(wires=2, dry_run=True)
         rotation = 1.23
-        op = gate_class(rotation, wires=[0, 1])
-        dev._apply_operation(op, circuit_index=0)
+        tape = qp.tape.QuantumScript(
+            [gate_class(rotation, wires=[0, 1])], [qp.probs(wires=[0, 1])], shots=10
+        )
+        dev.execute(tape)
 
-        gate = dev.input["circuit"][0]
+        gate = submitted_jobs[0]["input"]["circuit"][0]
         assert gate["gate"] == expected_ionq_gate
         assert gate["targets"] == [0, 1]
         assert "control" not in gate
@@ -1358,7 +1006,7 @@ class TestMemoryResults:
             qp.PauliX(0)
             qp.sample(wires=[0, 1])
         tape = qp.tape.QuantumScript.from_queue(_tape_queue, shots=4)
-        results = dev.batch_execute([tape])
+        results = dev.execute([tape])
 
         assert np.array_equal(results[0], [[1, 0], [0, 0], [1, 1], [1, 0]])
 
@@ -1407,7 +1055,7 @@ class TestMemoryResults:
             qp.sample(wires=[0, 1])
         tape = qp.tape.QuantumScript.from_queue(_tape_queue, shots=4)
 
-        results = dev.batch_execute([tape, tape])
+        results = dev.execute([tape, tape])
 
         assert np.array_equal(results[0], [[1, 0]] * 4)
         assert np.array_equal(results[1], [[0, 1]] * 4)
@@ -1450,7 +1098,6 @@ class TestMemoryResults:
 
         probs, marginal = circuit()
 
-        assert dev.histograms == []
         assert np.allclose(probs, [0.0, 0.0, 0.75, 0.25])
         assert np.allclose(marginal, [0.75, 0.25])
 
@@ -1500,7 +1147,7 @@ class TestMemoryResults:
             qp.probs(wires=[0, 1])
         tape = qp.tape.QuantumScript.from_queue(_tape_queue, shots=4)
 
-        results = dev.batch_execute([tape, tape])
+        results = dev.execute([tape, tape])
 
         assert np.allclose(results[0], [0.0, 0.0, 1.0, 0.0])
         assert np.allclose(results[1], [0.0, 1.0, 0.0, 0.0])
@@ -1541,14 +1188,12 @@ class TestMemoryResults:
             qp.sample(wires=[0, 1])
         tape = qp.tape.QuantumScript.from_queue(_tape_queue, shots=4)
 
-        dev.batch_execute([tape])
+        dev.execute([tape])
 
-        assert dev.memory_results is None
         assert f"{API_URL}/jobs/job-1/results/shots" not in requested
 
     def test_multi_circuit_histograms_without_memory(self, monkeypatch):
-        """Without memory, a multi-circuit job stores one histogram per child job
-        and no shotwise results are fetched."""
+        """Without memory, each child histogram produces samples without fetching shotwise results."""
         job_json = {
             "id": "parent",
             "status": "completed",
@@ -1582,10 +1227,8 @@ class TestMemoryResults:
             qp.sample(wires=[0, 1])
         tape = qp.tape.QuantumScript.from_queue(_tape_queue, shots=4)
 
-        results = dev.batch_execute([tape, tape])
+        results = dev.execute([tape, tape])
 
-        assert dev.memory_results is None
-        assert dev.histograms == [{"1": 1.0}, {"2": 1.0}]
         assert not any(url.endswith("/results/shots") for url in requested)
         assert np.array_equal(results[0], [[1, 0]] * 4)
         assert np.array_equal(results[1], [[0, 1]] * 4)
@@ -1597,8 +1240,8 @@ class TestMemoryResults:
 
         results = {
             "probabilities": {"url": "/v0.4/jobs/job-1/results/probabilities"},
-            "shots": {"url": "/v0.4/jobs/job-1/results/shots"}
-                   }
+            "shots": {"url": "/v0.4/jobs/job-1/results/shots"},
+        }
         job_json = {"id": "job-1", "status": "completed", "results": results}
         payloads = {
             f"{API_URL}/jobs/job-1": job_json,
@@ -1629,59 +1272,34 @@ class TestMemoryResults:
             qp.sample(wires=[0, 1])
         tape = qp.tape.QuantumScript.from_queue(_tape_queue, shots=4)
 
-        dev.batch_execute([tape])
-
-        assert dev.memory_results is None
+        dev.execute([tape])
+        assert not any(url.endswith("/results/shots") for url in requested)
 
     @pytest.mark.parametrize(
         "device_class, kwargs",
         [(SimulatorDevice, {"noise_model": "aria-1"}), (QPUDevice, {})],
     )
-    def test_generate_samples_from_memory(self, device_class, kwargs):
-        """generate_samples returns the fetched shotwise results in order."""
+    def test_samples_from_memory(self, monkeypatch, device_class, kwargs):
+        """Execution returns the fetched shotwise results in order."""
+        monkeypatch.setattr(
+            IonQDevice,
+            "_submit_job",
+            lambda self, payload: [np.array([[1, 0], [0, 0], [1, 0], [1, 0]])],
+        )
         dev = device_class(2, api_key=FAKE_API_KEY, memory=True, **kwargs)
-        dev.histograms = [{"0": 0.25, "2": 0.75}]
-        dev.memory_results = [np.array([[1, 0], [0, 0], [1, 0], [1, 0]])]
-
-        samples = dev.generate_samples(4)
+        tape = qp.tape.QuantumScript([qp.X(0)], [qp.sample(wires=[0, 1])], shots=4)
+        samples = dev.execute(tape)
 
         assert np.array_equal(samples, [[1, 0], [0, 0], [1, 0], [1, 0]])
 
-    @pytest.mark.parametrize(
-        "device_class, kwargs",
-        [(SimulatorDevice, {"noise_model": "aria-1"}), (QPUDevice, {})],
-    )
-    def test_memory_samples_require_circuit_index(self, device_class, kwargs):
-        """Sampling multi-circuit shotwise results without a circuit index raises."""
-        dev = device_class(2, api_key=FAKE_API_KEY, memory=True, **kwargs)
-        dev.memory_results = [np.array([[0, 0]]), np.array([[0, 1]])]
-
-        with pytest.raises(CircuitIndexNotSetException):
-            dev.generate_samples(4)
-
-    @pytest.mark.parametrize(
-        "device_class, kwargs",
-        [(SimulatorDevice, {"noise_model": "aria-1"}), (QPUDevice, {})],
-    )
-    def test_memory_no_results_raises(self, device_class, kwargs):
-        """Sampling or computing probabilities with memory before any job has run
-        raises a clear error."""
-        dev = device_class(2, api_key=FAKE_API_KEY, memory=True, **kwargs)
-
-        with pytest.raises(ValueError, match="No results are available"):
-            dev.generate_samples(4)
-
-        with pytest.raises(ValueError, match="No results are available"):
-            dev.probability()
-
-    def test_memory_none_entry_falls_back(self):
-        """A missing shotwise results entry falls back to probability sampling."""
+    def test_memory_ideal_simulator_uses_histogram(self, monkeypatch):
+        """The ideal simulator falls back to histogram sampling when memory is requested."""
         with pytest.warns(UserWarning, match=r"Shotwise results are not available"):
             dev = SimulatorDevice(2, api_key=FAKE_API_KEY, memory=True)
 
-        dev.histograms = [{"0": 1.0}]
-
-        samples = dev.generate_samples(4)
+        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self, payload: [{"0": 1.0}])
+        tape = qp.tape.QuantumScript([qp.X(0)], [qp.sample(wires=[0, 1])], shots=4)
+        samples = dev.execute(tape)
 
         assert np.array_equal(samples, np.zeros((4, 2)))
 
@@ -1694,10 +1312,10 @@ class TestMemoryResults:
             qp.sample(wires=[0, 1, 2])
         tape = qp.tape.QuantumScript.from_queue(_tape_queue, shots=100)
 
-        results = dev.batch_execute([tape])
+        results = dev.execute([tape])
 
-        assert len(dev.memory_results) == 1
-        assert dev.memory_results[0] is not None
+        assert len(results) == 1
+        assert results[0].shape == (100, 3)
         unique, counts = np.unique(results[0], axis=0, return_counts=True)
         assert np.array_equal(unique[np.argmax(counts)], [0, 1, 0])
 
@@ -1716,7 +1334,7 @@ class TestMemoryResults:
             qp.sample(wires=[0, 1, 2])
         tape2 = qp.tape.QuantumScript.from_queue(_tape2_queue, shots=100)
 
-        results = dev.batch_execute([tape1, tape2])
+        results = dev.execute([tape1, tape2])
 
         for result, expected in zip(results, ([1, 0, 0], [0, 0, 1])):
             unique, counts = np.unique(result, axis=0, return_counts=True)
@@ -1764,7 +1382,7 @@ class TestMidCircuitMeasurement:
             qp.cond(m, qp.PauliX)(0)
         tape = qp.tape.QuantumScript.from_queue(_tape_queue)
         with pytest.raises(ValueError, match="qp.cond.*not supported"):
-            circuit_requires_qasm3(tape)
+            IonQDevice(wires=2).preprocess_transforms()([tape.copy(shots=1024)])
 
     @pytest.mark.parametrize(
         "measurement",
@@ -1785,10 +1403,9 @@ class TestMidCircuitMeasurement:
         tape = qp.tape.QuantumScript.from_queue(_tape_queue)
         assert circuit_requires_qasm3(tape) is False
 
-    def test_postselect_raises(self, monkeypatch):
+    def test_postselect_raises(self, submitted_jobs):
         """A mid-circuit measurement with postselection is rejected."""
-        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
-        dev = IonQDevice(wires=(0,))
+        dev = IonQDevice(wires=(0,), dry_run=True)
         with qp.queuing.AnnotatedQueue() as _tape_queue:
             qp.Hadamard(0)
             qp.measure(0, postselect=0)
@@ -1796,7 +1413,8 @@ class TestMidCircuitMeasurement:
             qp.probs(wires=0)
         tape = qp.tape.QuantumScript.from_queue(_tape_queue, shots=1024)
         with pytest.raises(NotImplementedError, match="postselection"):
-            dev.apply(tape.operations, shots=1024)
+            qp.execute([tape], dev)
+        assert submitted_jobs == []
 
     def test_cond_else_raises(self):
         """A conditional with both true and false branches is not supported."""
@@ -1806,7 +1424,7 @@ class TestMidCircuitMeasurement:
             qp.cond(m, qp.PauliX, qp.PauliZ)(0)
         tape = qp.tape.QuantumScript.from_queue(_tape_queue)
         with pytest.raises(ValueError, match="qp.cond.*not supported"):
-            circuit_requires_qasm3(tape)
+            IonQDevice(wires=2).preprocess_transforms()([tape.copy(shots=1024)])
 
     def test_requires_qasm3_reuse(self):
         """A gate after a mid-circuit measurement (qubit reuse) requires the qasm3 path."""
@@ -1817,17 +1435,17 @@ class TestMidCircuitMeasurement:
         tape = qp.tape.QuantumScript.from_queue(_tape_queue)
         assert circuit_requires_qasm3(tape) is True
 
-    def test_qasm3_payload_shape(self, monkeypatch):
+    def test_qasm3_payload_shape(self, submitted_jobs):
         """MCM tapes serialize to an ionq.qasm3.v1 payload with QASM 3 input."""
-        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
-        dev = IonQDevice(wires=(0,))
+        dev = IonQDevice(wires=(0,), dry_run=True)
 
-        dev.apply(_mcm_tape().operations, shots=1024)
+        dev.execute(_mcm_tape())
 
-        assert dev.job["type"] == "ionq.qasm3.v1"
-        assert dev.job["input"]["qubits"] == 1
-        assert dev.job["shots"] == 1024
-        data = dev.job["input"]["data"]
+        assert submitted_jobs[-1]["type"] == "ionq.qasm3.v1"
+        assert submitted_jobs[-1]["input"]["qubits"] == 1
+        assert submitted_jobs[-1]["shots"] == 1024
+        assert submitted_jobs[-1]["settings"] == {"compilation": {}}
+        data = submitted_jobs[-1]["input"]["data"]
         assert data.startswith("OPENQASM 3.0;")
         # Exactly the operations we built (1 H, 2 X, 3 measure, 1 reset) and nothing injected.
         assert data.count("measure") == 3
@@ -1835,32 +1453,37 @@ class TestMidCircuitMeasurement:
         assert data.count("x q") == 2
         assert data.count("reset q") == 1
 
-    def test_qasm3_settings_passthrough(self, monkeypatch):
+    @pytest.mark.parametrize("compilation", [None, {}, {"opt": 0}])
+    def test_qasm3_settings_passthrough(self, submitted_jobs, compilation):
         """compilation and error_mitigation settings flow through on the qasm3 path."""
-        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
         dev = IonQDevice(
             wires=(0,),
-            compilation={"opt": 0},
+            dry_run=True,
+            compilation=compilation,
             error_mitigation={"debiasing": False},
         )
 
-        # Before apply, the job is a plain v1 payload with the settings
-        # verbatim.
-        assert dev.job["type"] == "ionq.circuit.v1"
-        assert dev.job["settings"]["compilation"] == {"opt": 0}
-        assert dev.job["settings"]["error_mitigation"] == {"debiasing": False}
+        plain = qp.tape.QuantumScript([qp.X(0)], [qp.probs(wires=0)], shots=1024)
+        dev.execute(plain)
+        assert submitted_jobs[-1]["type"] == "ionq.circuit.v1"
+        assert submitted_jobs[-1]["settings"].get("compilation") == compilation
+        assert submitted_jobs[-1]["settings"]["error_mitigation"] == {"debiasing": False}
 
-        dev.apply(_mcm_tape().operations, shots=1024)
+        dev.execute(_mcm_tape())
 
-        assert dev.job["type"] == "ionq.qasm3.v1"
-        assert dev.job["settings"]["compilation"] == {"opt": 0}
-        assert dev.job["settings"]["error_mitigation"] == {"debiasing": False}
+        assert submitted_jobs[-1]["type"] == "ionq.qasm3.v1"
+        assert submitted_jobs[-1]["settings"]["compilation"] == (compilation or {})
+        assert submitted_jobs[-1]["settings"]["error_mitigation"] == {"debiasing": False}
 
-    def test_qasm3_native_gateset(self, monkeypatch):
+        # Each execution builds its own payload, without QASM settings leaking into gate lists.
+        dev.execute(plain)
+        assert submitted_jobs[0] == submitted_jobs[2]
+        assert dev.compilation == compilation
+
+    def test_qasm3_native_gateset(self, submitted_jobs):
         """MCM circuits in the native gateset serialize with native gate
         spellings and without stdgates.inc."""
-        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
-        dev = IonQDevice(wires=2, gateset="native")
+        dev = IonQDevice(wires=2, gateset="native", dry_run=True)
 
         with qp.queuing.AnnotatedQueue() as _tape_queue:
             GPI(0.5, wires=[0])
@@ -1869,38 +1492,36 @@ class TestMidCircuitMeasurement:
             qp.probs(wires=[0, 1])
         tape = qp.tape.QuantumScript.from_queue(_tape_queue)
 
-        dev.apply(tape.operations, shots=1024)
+        dev.execute(tape.copy(shots=1024))
 
-        assert dev.job["type"] == "ionq.qasm3.v1"
-        data = dev.job["input"]["data"]
+        assert submitted_jobs[-1]["type"] == "ionq.qasm3.v1"
+        data = submitted_jobs[-1]["input"]["data"]
         assert "stdgates.inc" not in data
         assert "gpi(0.5) q[0];" in data
         assert "reset q[0];" in data
         assert "ms(0,0.5,0.25) q[0], q[1];" in data
 
-    def test_multi_circuit_mcm_uses_separate_jobs(self, monkeypatch):
+    def test_multi_circuit_mcm_uses_separate_jobs(self, submitted_jobs):
         """MCM circuits use separate QASM 3 jobs within a batch."""
-        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
         dev = IonQDevice(wires=(0,), dry_run=True)
 
-        assert dev.batch_execute([_mcm_tape(), _mcm_tape()]) == [[], []]
-        assert dev.job["type"] == "ionq.qasm3.v1"
+        assert dev.execute([_mcm_tape(), _mcm_tape()]) == ([], [])
+        assert len(submitted_jobs) == 2
+        assert all(payload["type"] == "ionq.qasm3.v1" for payload in submitted_jobs)
 
-    def test_qasm3_simulator_noise(self, monkeypatch):
+    def test_qasm3_simulator_noise(self, submitted_jobs):
         """MCM on the simulator carries the noise block, like the v1 path."""
-        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
-        dev = SimulatorDevice(wires=(0,), noise_model="ideal")
+        dev = SimulatorDevice(wires=(0,), noise_model="ideal", dry_run=True)
 
-        dev.apply(_mcm_tape().operations, shots=1024)
+        dev.execute(_mcm_tape())
 
-        assert dev.job["type"] == "ionq.qasm3.v1"
-        assert dev.job["backend"] == "simulator"
-        assert dev.job["noise"]["model"] == "ideal"
+        assert submitted_jobs[-1]["type"] == "ionq.qasm3.v1"
+        assert submitted_jobs[-1]["backend"] == "simulator"
+        assert submitted_jobs[-1]["noise"]["model"] == "ideal"
 
-    def test_qasm3_reset_payload(self, monkeypatch):
+    def test_qasm3_reset_payload(self, submitted_jobs):
         """A mid-circuit reset routes to qasm3 and the reset survives export."""
-        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
-        dev = IonQDevice(wires=(0,))
+        dev = IonQDevice(wires=(0,), dry_run=True)
 
         with qp.queuing.AnnotatedQueue() as _tape_queue:
             qp.Hadamard(0)
@@ -1909,15 +1530,13 @@ class TestMidCircuitMeasurement:
             qp.probs(wires=0)
         tape = qp.tape.QuantumScript.from_queue(_tape_queue)
 
-        dev.apply(tape.operations, shots=1024)
+        dev.execute(tape.copy(shots=1024))
 
-        assert dev.job["type"] == "ionq.qasm3.v1"
-        assert "reset" in dev.job["input"]["data"]
+        assert submitted_jobs[-1]["type"] == "ionq.qasm3.v1"
+        assert "reset" in submitted_jobs[-1]["input"]["data"]
 
-    def test_batch_execute_single_mcm_circuit(self, monkeypatch):
-        """A single MCM circuit submitted via batch_execute routes to qasm3,
-        with the diagonalizing rotations of its observables appended."""
-        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
+    def test_execute_single_mcm_circuit(self, submitted_jobs):
+        """Preprocessed MCM circuits retain their basis rotations in the QASM payload."""
         dev = IonQDevice(wires=(0,), dry_run=True)
 
         with qp.queuing.AnnotatedQueue() as _tape_queue:
@@ -1926,22 +1545,25 @@ class TestMidCircuitMeasurement:
             qp.expval(qp.PauliX(0))
         tape = qp.tape.QuantumScript.from_queue(_tape_queue, shots=1024)
 
-        results = dev.batch_execute([tape])
+        program = dev.preprocess_transforms()
+        prepared, postprocess = program([tape])
+        results = postprocess(dev.execute(prepared))
 
-        assert results == [[]]
-        assert dev.job["type"] == "ionq.qasm3.v1"
-        assert dev.job["input"]["qubits"] == 1
-        assert dev.job["shots"] == 1024
-        data = dev.job["input"]["data"]
+        assert results == ([],)
+        assert submitted_jobs[-1]["type"] == "ionq.qasm3.v1"
+        assert submitted_jobs[-1]["input"]["qubits"] == 1
+        assert submitted_jobs[-1]["shots"] == 1024
+        data = submitted_jobs[-1]["input"]["data"]
         assert data.count("x q") == 1
         assert data.count("reset q") == 1
-        # expval(PauliX) is diagonalized by a Hadamard after the circuit body
-        assert data.count("h q") == 1
-        assert data.rfind("h q") > data.rfind("reset q")
+        # The default pipeline adds one RY rotation after the reset and measures Z.
+        assert data.count("ry(") == 1
+        assert data.count("h q") == 0
+        assert data.rfind("ry(") > data.rfind("reset q")
 
     def test_capabilities_support_mid_circuit_measurements(self):
         """Capabilities accept mid-circuit measurements and reject conditionals."""
-        dev = IonQDevice(wires=(0,))
+        dev = IonQDevice(wires=(0,), dry_run=True)
 
         with qp.queuing.AnnotatedQueue() as _tape_queue:
             m = qp.measure(0)
@@ -1956,13 +1578,12 @@ class TestMidCircuitMeasurement:
         assert dev.capabilities.supports_operation(qp.PauliX(0)) is True
         assert dev.capabilities.supports_operation(qp.QubitUnitary(np.eye(2), wires=0)) is False
 
-    def test_apply_plain_with_rotations_stays_v1(self, monkeypatch):
-        """A tape without mid-circuit measurements stays on the v1 gate-list
-        path, with diagonalizing rotations appended after the operations."""
-        monkeypatch.setattr(IonQDevice, "_submit_job", lambda self: None)
-        dev = IonQDevice(wires=(0,))
+    def test_plain_with_rotations_stays_v1(self, submitted_jobs):
+        """The gate-list payload includes the basis rotation added by preprocessing."""
+        dev = IonQDevice(wires=(0,), dry_run=True)
 
-        dev.apply([qp.PauliX(0)], rotations=[qp.Hadamard(0)], shots=1024)
+        tape = qp.tape.QuantumScript([qp.X(0)], [qp.expval(qp.X(0))], shots=1024)
+        qp.execute([tape], dev)
 
-        assert dev.job["type"] == "ionq.circuit.v1"
-        assert [gate["gate"] for gate in dev.job["input"]["circuit"]] == ["x", "h"]
+        assert submitted_jobs[-1]["type"] == "ionq.circuit.v1"
+        assert [gate["gate"] for gate in submitted_jobs[-1]["input"]["circuit"]] == ["x", "ry"]
