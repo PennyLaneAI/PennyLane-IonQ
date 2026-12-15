@@ -478,7 +478,7 @@ class TestIonQPauliexp:
             shots=1024,
         )
 
-        result_ionq = dev.execute([tape])
+        result_ionq = qml.execute([tape], dev)
 
         simulator = qml.device("default.qubit", wires=1)
         result_simulator = qml.execute([tape.copy(shots=None)], simulator)

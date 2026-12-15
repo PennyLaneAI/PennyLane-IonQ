@@ -30,6 +30,7 @@ from pennylane2.core import CompilePipeline, transform
 from pennylane2.devices import Device, ExecutionConfig
 from pennylane2.devices.modifiers import simulator_tracking, single_tape_support
 from pennylane2.devices.preprocess import decompose
+from pennylane2.exceptions import DeviceError
 from pennylane2.measurements import ProbabilityMP
 from pennylane2.ops import Identity, MidMeasure, PauliX, PauliY, PauliZ
 from pennylane2.ops.op_math import Conditional, Exp, LinearCombination, Prod, SProd, Sum
@@ -98,8 +99,6 @@ _GATESET_OPS = {
 
 PAULI_MAP = {"PauliX": "X", "PauliY": "Y", "PauliZ": "Z", "Identity": "I"}
 
-NO_ANALYTIC_MSG = "The ionq device does not support analytic expectation values."
-
 NO_CONDITIONAL_MSG = (
     "Classically controlled operations (qp.cond) are not supported by the "
     "IonQ device. Apply qp.defer_measurements to the circuit (or use "
@@ -116,16 +115,16 @@ def circuit_requires_qasm3(circuit):
 def _validate_circuit(circuit):
     """Reject unsupported execution modes before submitting a job."""
     if not circuit.shots:
-        raise ValueError(NO_ANALYTIC_MSG)
+        raise DeviceError("The ionq device does not support analytic expectation values.")
     for operation in circuit.operations:
         if isinstance(operation, Conditional):
-            raise ValueError(NO_CONDITIONAL_MSG)
+            raise DeviceError(NO_CONDITIONAL_MSG)
         if isinstance(operation, MidMeasure) and operation.postselect is not None:
             raise NotImplementedError(
                 "Mid-circuit measurement with postselection is not supported on IonQ hardware."
             )
     if any(measurement.mv is not None for measurement in circuit.measurements):
-        raise ValueError("IonQ does not support returning mid-circuit measurement values.")
+        raise DeviceError("IonQ does not support returning mid-circuit measurement values.")
     return (circuit,), lambda results: results[0]
 
 
@@ -202,11 +201,13 @@ def _map_operand_to_term(operand):
             f"Supported operands: {supported}."
         ) from exc
 
+
 def _join_terms(terms, wires):
     """Pennylane uses big-endian ordering, IonQ uses little-endian ordering."""
     big_endian_term = "".join(terms.get(wire, "I") for wire in wires)
     little_endian_term = big_endian_term[::-1]
     return little_endian_term
+
 
 def _operations_to_ionq_pauli_names(ops, wires) -> list[str]:
     """Converts a list of operations to a list of IonQ compatible Pauli matrix names."""
