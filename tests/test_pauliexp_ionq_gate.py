@@ -475,7 +475,8 @@ class TestIonQPauliexp:
                 # Probs would be constant 0.5 (insensitive to sign).
             ],
             [qml.expval(qml.PauliY(0))],
-            shots=1024,
+            # Keep sampling fluctuations well below the sign-check tolerance.
+            shots=10000,
         )
 
         result_ionq = qml.execute([tape], dev)

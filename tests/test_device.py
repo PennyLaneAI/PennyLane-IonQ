@@ -111,7 +111,7 @@ class TestDeviceIntegration:
             qp.PauliX(wires=0)
             return qp.expval(qp.PauliZ(0))
 
-        with pytest.raises(ValueError, match="does not support analytic"):
+        with pytest.raises(qp.exceptions.DeviceError, match="does not support analytic"):
             circuit()
 
     def test_emptycircuit_warning(self, submitted_jobs):
@@ -1381,7 +1381,7 @@ class TestMidCircuitMeasurement:
             m = qp.measure(0)
             qp.cond(m, qp.PauliX)(0)
         tape = qp.tape.QuantumScript.from_queue(_tape_queue)
-        with pytest.raises(ValueError, match="qp.cond.*not supported"):
+        with pytest.raises(qp.exceptions.DeviceError, match="qp.cond.*not supported"):
             IonQDevice(wires=2).preprocess_transforms()([tape.copy(shots=1024)])
 
     @pytest.mark.parametrize(
@@ -1423,7 +1423,7 @@ class TestMidCircuitMeasurement:
             m = qp.measure(0)
             qp.cond(m, qp.PauliX, qp.PauliZ)(0)
         tape = qp.tape.QuantumScript.from_queue(_tape_queue)
-        with pytest.raises(ValueError, match="qp.cond.*not supported"):
+        with pytest.raises(qp.exceptions.DeviceError, match="qp.cond.*not supported"):
             IonQDevice(wires=2).preprocess_transforms()([tape.copy(shots=1024)])
 
     def test_requires_qasm3_reuse(self):

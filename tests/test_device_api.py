@@ -151,7 +151,7 @@ def test_invalid_batch_fails_before_any_submission(ionq_backend):
     device = SimulatorDevice(1)
     valid = QuantumScript([qp.X(0)], [qp.probs(wires=0)], shots=5)
     analytic = valid.copy(shots=None)
-    with pytest.raises(ValueError, match="does not support analytic"):
+    with pytest.raises(qp.exceptions.DeviceError, match="does not support analytic"):
         qp.execute((valid, analytic), device)
     assert ionq_backend == []
 
@@ -325,7 +325,11 @@ def test_invalid_circuits_fail_before_submission(monkeypatch):
     monkeypatch.setattr(IonQDevice, "_submit_job", unexpected_submit)
     device = SimulatorDevice(1)
     cases = [
-        (QuantumScript([qp.X(0)], [qp.probs(wires=0)]), ValueError, "does not support analytic"),
+        (
+            QuantumScript([qp.X(0)], [qp.probs(wires=0)]),
+            qp.exceptions.DeviceError,
+            "does not support analytic",
+        ),
         (
             QuantumScript([qp.X(0)], [qp.state()], shots=2),
             qp.exceptions.DeviceError,
@@ -380,7 +384,8 @@ def test_mid_circuit_restrictions(mode):
         "conditional": "qp.cond",
         "return_value": "measurement values",
     }
-    with pytest.raises((ValueError, NotImplementedError), match=messages[mode]):
+    exception = NotImplementedError if mode == "postselection" else qp.exceptions.DeviceError
+    with pytest.raises(exception, match=messages[mode]):
         program((tape,))
 
 
