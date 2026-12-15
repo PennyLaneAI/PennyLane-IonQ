@@ -1,0 +1,71 @@
+# Copyright 2026 Xanadu Quantum Technologies Inc.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#     http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+schema = 3
+
+# Both gate sets are declared here; each device selects its configured gate set.
+[operators.gates]
+PauliX = {}
+PauliY = {}
+PauliZ = {}
+Hadamard = {}
+CNOT = {}
+Toffoli = {}
+Evolution = {}
+SWAP = {}
+RX = {}
+RY = {}
+RZ = {}
+S = { properties = ["invertible"] }
+T = { properties = ["invertible"] }
+SX = { properties = ["invertible"] }
+XX = {}
+YY = {}
+ZZ = {}
+IsingXX = {}
+IsingYY = {}
+IsingZZ = {}
+
+GPI = {}
+GPI2 = {}
+MS = {}
+
+# These operations are handled in Python, without emitting a gate-list entry.
+Identity = {}
+GlobalPhase = {}
+Barrier = {}
+MidMeasure = {}
+
+# IonQ measures in the computational basis. Other bases are diagonalized by
+# the default device preprocessing before execution.
+[operators.observables]
+PauliZ = {}
+Identity = {}
+Prod = {}
+SProd = {}
+Sum = {}
+LinearCombination = {}
+
+[measurement_processes]
+ExpectationMP = { conditions = ["finiteshots"] }
+VarianceMP = { conditions = ["finiteshots"] }
+ProbabilityMP = { conditions = ["finiteshots"] }
+SampleMP = { conditions = ["finiteshots"] }
+CountsMP = { conditions = ["finiteshots"] }
+
+[compilation]
+qjit_compatible = false
+runtime_code_generation = false
+dynamic_qubit_management = false
+overlapping_observables = true
+non_commuting_observables = false
+initial_state_prep = false
+supported_mcm_methods = ["device"]

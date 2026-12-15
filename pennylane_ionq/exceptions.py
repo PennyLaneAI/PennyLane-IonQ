@@ -3,21 +3,6 @@ This file contains the definition of several custom exceptions raised in this mo
 """
 
 
-class CircuitIndexNotSetException(Exception):
-    """Raised after submitting multiple circuits if the circuit index is not set
-    before the user want to access implementation methods of ``IonQDevice``
-    like ``probability()``, ``estimate_probability()``, ``sample()`` or the
-    ``prob`` property.
-    """
-
-    def __init__(self):
-        self.message = (
-            "Because multiple circuits have been submitted in this job, the index of the circuit "
-            "you want to access must be first set via the set_current_circuit_index device method."
-        )
-        super().__init__(self.message)
-
-
 class NotSupportedEvolutionInstance(Exception):
     """Raised when Evolution operation generator is not yet supported and is not converted to
     pauliexp IonQ gate.
