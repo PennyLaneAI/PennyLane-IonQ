@@ -479,7 +479,7 @@ class TestDeviceIntegration:
 
         a = 0.543
         b = 0.123
-        c = qp.numpy.array(0.987, requires_grad=False)
+        c = np.array(0.987)
 
         @qp.set_shots(shots)
         @qp.qnode(dev)
@@ -763,7 +763,7 @@ class TestJobSerialization:
             (
                 [0],
                 "qis",
-                [qp.RX(1.2345, 0), qp.RY(qp.numpy.array(2.3456), 0)],
+                [qp.RX(1.2345, 0), qp.RY(np.array(2.3456), 0)],
                 [
                     {"gate": "rx", "target": 0, "rotation": 1.2345},
                     {"gate": "ry", "target": 0, "rotation": 2.3456},
