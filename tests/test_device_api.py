@@ -16,6 +16,7 @@
 from copy import deepcopy
 from dataclasses import replace
 
+import jax.numpy as jnp
 import numpy as np
 import pennylane2 as qp
 import pytest
@@ -166,7 +167,7 @@ def test_parameter_shift_gradient(ionq_backend):
         qp.RX(angle, 0)
         return qp.expval(qp.Z(0))
 
-    angle = qp.numpy.array(0.7, requires_grad=True)
+    angle = jnp.array(0.7)
     assert qp.grad(circuit)(angle) == pytest.approx(-np.sin(0.7), abs=0.001)
 
 
